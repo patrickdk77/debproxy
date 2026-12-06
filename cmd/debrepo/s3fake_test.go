@@ -42,6 +42,7 @@ type memS3 struct {
 	mu      sync.Mutex
 	objects map[string]memObject
 	gets    []string
+	puts    []string
 	keyIDs  []string
 }
 
@@ -90,10 +91,23 @@ func (m *memS3) getsSeen() []string {
 	return append([]string(nil), m.gets...)
 }
 
-func (m *memS3) resetGets() {
+func (m *memS3) putsSeen() []string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.gets = nil
+	return append([]string(nil), m.puts...)
+}
+
+// resetSeen forgets the GETs and PUTs seen so far.
+func (m *memS3) resetSeen() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.gets, m.puts = nil, nil
+}
+
+func (m *memS3) remove(key string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.objects, key)
 }
 
 // signedOnlyBy fails the test unless every request the fake saw was
@@ -140,6 +154,7 @@ func (m *memS3) handle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		m.objects[key] = memObject{data: data, modTime: m.nextModTime(key)}
+		m.puts = append(m.puts, key)
 		w.Header().Set("ETag", etagOf(data))
 		w.WriteHeader(http.StatusOK)
 	case r.Method == http.MethodGet || r.Method == http.MethodHead:

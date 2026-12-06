@@ -145,9 +145,27 @@ State is written atomically: the current `.debrepo.zst` is renamed to
 `.debrepo.old.zst` before the new state is written. On load failure the old
 file is used as a fallback.
 
+Before publishing a codename, debrepo checks whether the suite in place is
+already what this run would write. `InRelease` and `Release.gpg` must
+verify with the signing key and sign the `Release` file in place; `Release`
+must carry the current Origin, Label, Suite, Codename, Architectures,
+Components and Acquire-By-Hash and nothing else, and list exactly the index files this run
+would write with exactly the hash sections it writes; every listed file
+must be present with the listed size and hashes; the Packages and Sources
+content built from the saved state must match the listed plain entries;
+and the by-hash copy of each written file must be present with the same
+size. When all of that holds nothing is written, so `InRelease` keeps its
+Date and clients that already have it fetch nothing. A package whose mtime
+changed but whose content did not is read again and yields the same
+indexes, so it writes nothing either. Otherwise the first difference found
+is logged and the suite is published again. A listed index that cannot be
+read fails the codename, as a listed package does. The check reads the
+index files, not the packages; on S3 that is one GET per index object.
+
 Pass `-force` to discard all saved state and reprocess every package from
-scratch. This rewrites the state files unconditionally and is useful after
-moving files or recovering from a corrupted state.
+scratch. This rewrites the state files and publishes every suite
+unconditionally, and is useful after moving files or recovering from a
+corrupted state.
 
 ## Signing key
 

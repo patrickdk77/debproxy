@@ -116,6 +116,10 @@ func run(ctx context.Context, repo repoFS, osName, origin, label string, force b
 	return nil
 }
 
+// processCodename reconciles the state of every component under
+// codenamePath with its files and publishes the suite, unless the indexes
+// in place are already the ones this run would write
+// (publish.SuiteCurrent); force publishes regardless.
 func processCodename(ctx context.Context, repo repoFS, codenamePath, codename string, poolParas map[string][]*apt.Paragraph, osName, origin, label string, force bool, key *signing.Key) error {
 	slog.Info("processing codename", "codename", codename)
 
@@ -209,6 +213,7 @@ func processCodename(ctx context.Context, repo repoFS, codenamePath, codename st
 			paras = append(paras, para)
 			newCount++
 		}
+		sortByField(paras, "Filename")
 
 		if newCount > 0 || removedCount > 0 || modifiedCount > 0 || force {
 			slog.Info("state updated", "component", comp, "added", newCount, "removed", removedCount, "modified", modifiedCount)
@@ -288,6 +293,7 @@ func processCodename(ctx context.Context, repo repoFS, codenamePath, codename st
 			srcParas = append(srcParas, para)
 			srcNewCount++
 		}
+		sortByField(srcParas, "X-DscPath")
 
 		if srcNewCount > 0 || srcRemovedCount > 0 || srcModifiedCount > 0 || (force && len(srcDiskFiles) > 0) {
 			slog.Info("source state updated", "component", comp, "added", srcNewCount, "removed", srcRemovedCount, "modified", srcModifiedCount)
@@ -359,7 +365,7 @@ func processCodename(ctx context.Context, repo repoFS, codenamePath, codename st
 		return strings.ReplaceAll(s, "{codename}", codename)
 	}
 
-	return publish.GenerateSuite(ctx, repo, "", publish.SuiteInput{
+	in := publish.SuiteInput{
 		OS:            expand(osName),
 		Codename:      codename,
 		Suite:         codename,
@@ -371,7 +377,19 @@ func processCodename(ctx context.Context, repo repoFS, codenamePath, codename st
 		SourceStanzas: sourceStanzas,
 		Compression:   publish.DefaultSnapshotCompression,
 		HashTypes:     []string{"md5sum", "sha1", "sha256", "sha512"},
-	}, key)
+	}
+	if !force {
+		reason, err := publish.SuiteCurrent(ctx, repoSource{repo}, "", in, key)
+		if err != nil {
+			return fmt.Errorf("check published indexes: %w", err)
+		}
+		if reason == "" {
+			slog.Info("published indexes are current", "codename", codename)
+			return nil
+		}
+		slog.Info("republishing", "codename", codename, "reason", reason)
+	}
+	return publish.GenerateSuite(ctx, repo, "", in, key)
 }
 
 // processDeb builds the Packages stanza for the .deb at filename, which is
@@ -484,6 +502,12 @@ func warnWalkErr(kind, p string, err error) bool {
 	}
 	slog.Warn("walk "+kind+": skipping entry", "path", p, "err", err)
 	return true
+}
+
+// sortByField orders paras by one field, so the indexes and the state do
+// not depend on which files were reprocessed in which run.
+func sortByField(paras []*apt.Paragraph, key string) {
+	sort.SliceStable(paras, func(i, j int) bool { return paras[i].Get(key) < paras[j].Get(key) })
 }
 
 func sortedKeys(m map[string]bool) []string {
@@ -678,6 +702,7 @@ func scanPool(ctx context.Context, repo repoFS, force bool) (map[string][]*apt.P
 			paras = append(paras, para)
 			newCount++
 		}
+		sortByField(paras, "Filename")
 
 		if newCount > 0 || removedCount > 0 || modifiedCount > 0 || force {
 			slog.Info("pool state updated", "component", comp, "added", newCount, "removed", removedCount, "modified", modifiedCount)

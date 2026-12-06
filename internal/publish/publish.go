@@ -217,6 +217,99 @@ func hashBytes(data []byte, types []string) hashedFile {
 // it stays valid after reuse.
 var variantBufPool = sync.Pool{New: func() any { return new(bytes.Buffer) }}
 
+// compVariant is one output form of an index: its file suffix and the
+// writer that produces it.
+type compVariant struct {
+	suffix    string
+	newWriter func(io.Writer) (io.WriteCloser, error)
+}
+
+// compressionVariants lists the forms GenerateSuite writes for c, in the
+// order it writes them. xz is ~10x slower than gz/zstd; apt falls back to
+// gz when xz is absent, so it is typically only worth the cost for
+// snapshots.
+func compressionVariants(c Compression) []compVariant {
+	var variants []compVariant
+	if c.Plain {
+		variants = append(variants, compVariant{"", func(w io.Writer) (io.WriteCloser, error) {
+			return nopWriteCloser{w}, nil
+		}})
+	}
+	if c.XZ {
+		variants = append(variants, compVariant{".xz", func(w io.Writer) (io.WriteCloser, error) {
+			return xz.WriterConfig{DictCap: 64 << 20}.NewWriter(w)
+		}})
+	}
+	if c.GZip > 0 {
+		level := c.GZip
+		variants = append(variants, compVariant{".gz", func(w io.Writer) (io.WriteCloser, error) {
+			return gzip.NewWriterLevel(w, level)
+		}})
+	}
+	if c.ZStd > 0 {
+		encoderLevel := zstd.EncoderLevelFromZstd(c.ZStd)
+		variants = append(variants, compVariant{".zst", func(w io.Writer) (io.WriteCloser, error) {
+			return zstd.NewWriter(w, zstd.WithEncoderLevel(encoderLevel))
+		}})
+	}
+	return variants
+}
+
+// streamStanzas fans stanzas through hashers and all compressors simultaneously
+// via io.MultiWriter so the full plain content is never assembled into one buffer.
+// It returns a hashedFile with size and all configured hashes populated (rel unset).
+// variants names varWCs for error messages; with no writers it only hashes.
+func streamStanzas(stanzas []string, hashTypes []string, variants []compVariant, varWCs []io.WriteCloser) (hf hashedFile, err error) {
+	hw, populateHashes := hashWriters(hashTypes)
+	var sw sizeWriter
+
+	dests := make([]io.Writer, 0, 1+len(hw)+len(varWCs))
+	dests = append(dests, &sw)
+	dests = append(dests, hw...)
+	for i := range varWCs {
+		dests = append(dests, varWCs[i])
+	}
+	mw := io.MultiWriter(dests...)
+
+	var writeErr error
+	write := func(s string) {
+		if writeErr != nil {
+			return
+		}
+		_, writeErr = io.WriteString(mw, s)
+	}
+	for i, s := range stanzas {
+		if i > 0 {
+			write("\n")
+		}
+		write(s)
+	}
+	if n := len(stanzas); n > 0 {
+		last := stanzas[n-1]
+		if len(last) == 0 || last[len(last)-1] != '\n' {
+			write("\n")
+		}
+	}
+	if writeErr != nil {
+		return hashedFile{}, writeErr
+	}
+	for i, wc := range varWCs {
+		if cerr := wc.Close(); cerr != nil && err == nil {
+			suf := variants[i].suffix
+			if suf == "" {
+				suf = "plain"
+			}
+			err = fmt.Errorf("close %s: %w", suf, cerr)
+		}
+	}
+	if err != nil {
+		return hashedFile{}, err
+	}
+	hf.size = sw.n
+	populateHashes(&hf)
+	return hf, nil
+}
+
 // GenerateSuite writes the dists/ tree for a suite under prefix (e.g.
 // "2026-04-30/debian"), signing Release with key.
 func GenerateSuite(ctx context.Context, sink FileSink, prefix string, in SuiteInput, key *signing.Key) error {
@@ -224,93 +317,8 @@ func GenerateSuite(ctx context.Context, sink FileSink, prefix string, in SuiteIn
 
 	var files []hashedFile
 
-	// Build the list of compression variants to produce.
-	// xz is ~10x slower than gz/zstd; apt falls back to gz when xz is absent,
-	// so it is typically only worth the cost for snapshots.
-	type compVariant struct {
-		suffix    string
-		newWriter func(io.Writer) (io.WriteCloser, error)
-	}
-	var variants []compVariant
-	if in.Compression.Plain {
-		variants = append(variants, compVariant{"", func(w io.Writer) (io.WriteCloser, error) {
-			return nopWriteCloser{w}, nil
-		}})
-	}
-	if in.Compression.XZ {
-		variants = append(variants, compVariant{".xz", func(w io.Writer) (io.WriteCloser, error) {
-			return xz.WriterConfig{DictCap: 64 << 20}.NewWriter(w)
-		}})
-	}
-	if in.Compression.GZip > 0 {
-		level := in.Compression.GZip
-		variants = append(variants, compVariant{".gz", func(w io.Writer) (io.WriteCloser, error) {
-			return gzip.NewWriterLevel(w, level)
-		}})
-	}
-	if in.Compression.ZStd > 0 {
-		level := in.Compression.ZStd
-		encoderLevel := zstd.EncoderLevelFromZstd(level)
-		variants = append(variants, compVariant{".zst", func(w io.Writer) (io.WriteCloser, error) {
-			return zstd.NewWriter(w, zstd.WithEncoderLevel(encoderLevel))
-		}})
-	}
-
+	variants := compressionVariants(in.Compression)
 	hashTypes := hashTypesForHashing(in.HashTypes)
-
-	// streamStanzas fans stanzas through hashers and all compressors simultaneously
-	// via io.MultiWriter so the full plain content is never assembled into one buffer.
-	// It returns a hashedFile with size and all configured hashes populated (rel unset).
-	streamStanzas := func(stanzas []string, varWCs []io.WriteCloser) (hf hashedFile, err error) {
-		hw, populateHashes := hashWriters(hashTypes)
-		var sw sizeWriter
-
-		dests := make([]io.Writer, 0, 1+len(hw)+len(varWCs))
-		dests = append(dests, &sw)
-		dests = append(dests, hw...)
-		for i := range varWCs {
-			dests = append(dests, varWCs[i])
-		}
-		mw := io.MultiWriter(dests...)
-
-		var writeErr error
-		write := func(s string) {
-			if writeErr != nil {
-				return
-			}
-			_, writeErr = io.WriteString(mw, s)
-		}
-		for i, s := range stanzas {
-			if i > 0 {
-				write("\n")
-			}
-			write(s)
-		}
-		if n := len(stanzas); n > 0 {
-			last := stanzas[n-1]
-			if len(last) == 0 || last[len(last)-1] != '\n' {
-				write("\n")
-			}
-		}
-		if writeErr != nil {
-			return hashedFile{}, writeErr
-		}
-		for i, wc := range varWCs {
-			if cerr := wc.Close(); cerr != nil && err == nil {
-				suf := variants[i].suffix
-				if suf == "" {
-					suf = "plain"
-				}
-				err = fmt.Errorf("close %s: %w", suf, cerr)
-			}
-		}
-		if err != nil {
-			return hashedFile{}, err
-		}
-		hf.size = sw.n
-		populateHashes(&hf)
-		return hf, nil
-	}
 
 	comps := append([]string(nil), in.Components...)
 	sort.Strings(comps)
@@ -375,7 +383,7 @@ func GenerateSuite(ctx context.Context, sink FileSink, prefix string, in SuiteIn
 					varWCs[i] = wc
 				}
 
-				ph, err := streamStanzas(stanzas, varWCs)
+				ph, err := streamStanzas(stanzas, hashTypes, variants, varWCs)
 				if err != nil {
 					batchResults[j] = jobResult{err: err}
 					return
@@ -460,7 +468,7 @@ func GenerateSuite(ctx context.Context, sink FileSink, prefix string, in SuiteIn
 			varWCs[i] = wc
 		}
 
-		ph, err := streamStanzas(stanzas, varWCs)
+		ph, err := streamStanzas(stanzas, hashTypes, variants, varWCs)
 		if err != nil {
 			returnBufs()
 			return err
@@ -532,6 +540,13 @@ func GenerateSuite(ctx context.Context, sink FileSink, prefix string, in SuiteIn
 }
 
 func buildRelease(in SuiteInput, files []hashedFile) string {
+	return buildReleaseBody(releaseHeader(in), in, files)
+}
+
+// releaseHeader is the Release paragraph before its hash sections: every
+// field apart from Date is a function of in, which is what SuiteCurrent
+// compares a published Release against.
+func releaseHeader(in SuiteInput) *apt.Paragraph {
 	p := apt.NewParagraph()
 	if in.Origin != "" {
 		p.Set("Origin", in.Origin)
@@ -564,7 +579,10 @@ func buildRelease(in SuiteInput, files []hashedFile) string {
 	// in the meantime (the race behind "File has unexpected size" errors on
 	// a fast-rotating /live view).
 	p.Set("Acquire-By-Hash", "yes")
+	return p
+}
 
+func buildReleaseBody(p *apt.Paragraph, in SuiteInput, files []hashedFile) string {
 	sort.Slice(files, func(i, j int) bool { return files[i].rel < files[j].rel })
 
 	// Write hash sections in Debian convention order: MD5Sum, SHA1, SHA256, SHA512.

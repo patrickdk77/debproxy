@@ -185,13 +185,16 @@ func TestRunLocalRepository(t *testing.T) {
 		t.Fatalf("Packages has the wrong Filename fields:\n%s", packages)
 	}
 	checkSources(t, repo)
+	inRelease := readRepoFile(t, repo, "dists/trixie/InRelease")
 
-	// An unchanged tree leaves the state alone: nothing to rotate.
+	// An unchanged tree leaves the state and the published indexes alone:
+	// nothing to rotate, nothing to sign again.
 	state := filepath.Join(root, "dists/trixie/main/.debrepo.zst")
 	before, err := os.Stat(state)
 	if err != nil {
 		t.Fatal(err)
 	}
+	inReleaseBefore := statRepoFile(t, root, "dists/trixie/InRelease")
 	if err := run(ctx, repo, "myorg", "MyOrg", "myorg", false, key); err != nil {
 		t.Fatal(err)
 	}
@@ -204,6 +207,9 @@ func TestRunLocalRepository(t *testing.T) {
 	}
 	if _, err := os.Stat(state[:len(state)-len(".zst")] + ".old.zst"); err == nil {
 		t.Fatal("previous state kept although nothing changed")
+	}
+	if !bytes.Equal(readRepoFile(t, repo, "dists/trixie/InRelease"), inRelease) || !statRepoFile(t, root, "dists/trixie/InRelease").ModTime().Equal(inReleaseBefore.ModTime()) {
+		t.Fatal("InRelease rewritten although nothing changed")
 	}
 
 	// A replaced .deb (same size, newer mtime) is reprocessed and the
@@ -223,6 +229,171 @@ func TestRunLocalRepository(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(root, "dists/trixie/main/.debrepo.old.zst")); err != nil {
 		t.Fatalf("previous state not kept: %v", err)
+	}
+	if bytes.Equal(readRepoFile(t, repo, "dists/trixie/InRelease"), inRelease) {
+		t.Fatal("InRelease not rewritten for the changed package")
+	}
+}
+
+func statRepoFile(t *testing.T, root, rel string) os.FileInfo {
+	t.Helper()
+	fi, err := os.Stat(filepath.Join(root, filepath.FromSlash(rel)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fi
+}
+
+// setBack moves a file's mtime ten seconds into the past, so a rewrite in
+// the same second as the previous run still shows.
+func setBack(t *testing.T, root, rel string) time.Time {
+	t.Helper()
+	past := time.Now().Add(-10 * time.Second)
+	if err := os.Chtimes(filepath.Join(root, filepath.FromSlash(rel)), past, past); err != nil {
+		t.Fatal(err)
+	}
+	return past
+}
+
+// With no package change, the suite is still republished when what is
+// published is not what the run would write.
+func TestRunLocalRepositoryRepublishesStaleIndexes(t *testing.T) {
+	ctx := context.Background()
+	key, keyring := testSigningKey(t)
+	root := t.TempDir()
+	writeLocal(t, root, "dists/trixie/main/deb/hello_1.0_amd64.deb", buildTestDeb(t, "hello", "1.0", "amd64"))
+	writeLocal(t, root, "dists/trixie/main/deb/zzz_1.0_amd64.deb", buildTestDeb(t, "zzz", "1.0", "amd64"))
+	if err := os.MkdirAll(filepath.Join(root, "dists/trixie/main/binary-amd64"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeLocal(t, root, "pool/main/w/world/world_2.0_amd64.deb", buildTestDeb(t, "world", "2.0", "amd64"))
+	repo := localRepo{root: root}
+	runAgain := func(label string, force bool) bool {
+		t.Helper()
+		past := setBack(t, root, "dists/trixie/InRelease")
+		if err := run(ctx, repo, "myorg", "MyOrg", label, force, key); err != nil {
+			t.Fatal(err)
+		}
+		checkPublished(t, repo, keyring)
+		return statRepoFile(t, root, "dists/trixie/InRelease").ModTime().After(past)
+	}
+	if err := run(ctx, repo, "myorg", "MyOrg", "myorg", false, key); err != nil {
+		t.Fatal(err)
+	}
+	if runAgain("myorg", false) {
+		t.Fatal("InRelease rewritten although nothing changed")
+	}
+
+	// A touched package is read again but yields the same indexes, in the
+	// same order, although it is now the last one reprocessed.
+	hello := filepath.Join(root, "dists/trixie/main/deb/hello_1.0_amd64.deb")
+	later := time.Now().Add(5 * time.Second)
+	if err := os.Chtimes(hello, later, later); err != nil {
+		t.Fatal(err)
+	}
+	if runAgain("myorg", false) {
+		t.Fatal("InRelease rewritten for a package with a new mtime and the same content")
+	}
+
+	const gz = "dists/trixie/main/binary-amd64/Packages.gz"
+	if err := os.Remove(filepath.Join(root, gz)); err != nil {
+		t.Fatal(err)
+	}
+	if !runAgain("myorg", false) {
+		t.Fatal("missing Packages.gz did not republish")
+	}
+	good := readRepoFile(t, repo, gz)
+
+	writeLocal(t, root, gz, []byte("not an index"))
+	if !runAgain("myorg", false) {
+		t.Fatal("corrupt Packages.gz did not republish")
+	}
+	if !bytes.Equal(readRepoFile(t, repo, gz), good) {
+		t.Fatal("corrupt Packages.gz not rewritten")
+	}
+
+	if err := os.MkdirAll(filepath.Join(root, "dists/trixie/main/binary-arm64"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if !runAgain("myorg", false) {
+		t.Fatal("new architecture directory did not republish")
+	}
+	if _, err := os.Stat(filepath.Join(root, "dists/trixie/main/binary-arm64/Packages")); err != nil {
+		t.Fatalf("no Packages for the new architecture: %v", err)
+	}
+
+	writeLocal(t, root, "pool/main/o/other/other_1.0_amd64.deb", buildTestDeb(t, "other", "1.0", "amd64"))
+	if !runAgain("myorg", false) {
+		t.Fatal("pool change did not republish")
+	}
+	if !stanza(checkPublished(t, repo, keyring), "other", "1.0") {
+		t.Fatal("pool package missing from Packages")
+	}
+
+	if !runAgain("newlabel", false) {
+		t.Fatal("changed Release Label did not republish")
+	}
+	if !bytes.Contains(readRepoFile(t, repo, "dists/trixie/Release"), []byte("\nLabel: newlabel\n")) {
+		t.Fatal("Release Label not updated")
+	}
+
+	if !runAgain("newlabel", true) {
+		t.Fatal("-force did not republish")
+	}
+}
+
+// failingRepo answers one path with an error that is not fs.ErrNotExist.
+type failingRepo struct {
+	repoFS
+	failOpen string
+	failStat string
+}
+
+var errDenied = errors.New("access denied")
+
+func (f failingRepo) open(ctx context.Context, rel string) (io.ReadCloser, error) {
+	if rel == f.failOpen {
+		return nil, errDenied
+	}
+	return f.repoFS.open(ctx, rel)
+}
+
+func (f failingRepo) stat(ctx context.Context, rel string) (int64, bool, error) {
+	if rel == f.failStat {
+		return 0, false, errDenied
+	}
+	return f.repoFS.stat(ctx, rel)
+}
+
+// A published file that cannot be read for the check fails the codename
+// instead of being rewritten or trusted.
+func TestRunFailsWhenPublishedIndexesCannotBeChecked(t *testing.T) {
+	ctx := context.Background()
+	key, _ := testSigningKey(t)
+	root := t.TempDir()
+	writeLocal(t, root, "dists/trixie/main/deb/hello_1.0_amd64.deb", buildTestDeb(t, "hello", "1.0", "amd64"))
+	repo := localRepo{root: root}
+	if err := run(ctx, repo, "myorg", "MyOrg", "myorg", false, key); err != nil {
+		t.Fatal(err)
+	}
+	byHash, err := filepath.Glob(filepath.Join(root, "dists/trixie/main/binary-amd64/by-hash/SHA256/*"))
+	if err != nil || len(byHash) == 0 {
+		t.Fatalf("no by-hash copies: %v", err)
+	}
+	rel, _ := filepath.Rel(root, byHash[0])
+	for _, failing := range []failingRepo{
+		{repoFS: repo, failOpen: "dists/trixie/InRelease"},
+		{repoFS: repo, failOpen: "dists/trixie/main/binary-amd64/Packages.gz"},
+		{repoFS: repo, failStat: filepath.ToSlash(rel)},
+	} {
+		past := setBack(t, root, "dists/trixie/InRelease")
+		err := run(ctx, failing, "myorg", "MyOrg", "myorg", false, key)
+		if err == nil || !strings.Contains(err.Error(), "1 of 1 codenames failed") {
+			t.Fatalf("%+v: run returned %v", failing, err)
+		}
+		if statRepoFile(t, root, "dists/trixie/InRelease").ModTime().After(past) {
+			t.Fatalf("%+v: InRelease rewritten although the check failed", failing)
+		}
 	}
 }
 
@@ -303,7 +474,7 @@ func TestRunS3Repository(t *testing.T) {
 	}
 
 	// A second run reads the state objects and downloads no .deb again.
-	fake.resetGets()
+	fake.resetSeen()
 	repo, err = openRepo(ctx, dir, flags)
 	if err != nil {
 		t.Fatal(err)
@@ -319,11 +490,31 @@ func TestRunS3Repository(t *testing.T) {
 	if _, ok := fake.get("debian/dists/trixie/main/.debrepo.old.zst"); ok {
 		t.Fatal("previous state kept although nothing changed")
 	}
+	if puts := fake.putsSeen(); len(puts) != 0 {
+		t.Fatalf("unchanged run wrote %v", puts)
+	}
+
+	// Without InRelease the suite is published again, with no .deb read.
+	fake.remove("debian/dists/trixie/InRelease")
+	fake.resetSeen()
+	repo, err = openRepo(ctx, dir, flags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := run(ctx, repo, "myorg", "MyOrg", "myorg", false, key); err != nil {
+		t.Fatal(err)
+	}
+	checkPublished(t, repo, keyring)
+	for _, k := range fake.getsSeen() {
+		if strings.HasSuffix(k, ".deb") {
+			t.Fatalf("unchanged package downloaded again: %s", k)
+		}
+	}
 
 	// A replaced object (same size, newer LastModified) is downloaded once,
 	// reprocessed, and the previous state is kept as .old.
 	fake.put(helloKey, buildTestDeb(t, "hello", "1.0.1", "amd64"))
-	fake.resetGets()
+	fake.resetSeen()
 	repo, err = openRepo(ctx, dir, flags)
 	if err != nil {
 		t.Fatal(err)
@@ -346,6 +537,22 @@ func TestRunS3Repository(t *testing.T) {
 	}
 	if _, ok := fake.get("debian/dists/trixie/main/.debrepo.old.zst"); !ok {
 		t.Fatal("previous state not kept")
+	}
+
+	// A policy that denies reading a published index fails the codename
+	// instead of treating the index as missing and signing a new one.
+	fake.denyGet = map[string]bool{"debian/dists/trixie/main/binary-amd64/Packages.gz": true}
+	fake.resetSeen()
+	repo, err = openRepo(ctx, dir, flags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = run(ctx, repo, "myorg", "MyOrg", "myorg", false, key)
+	if err == nil || !strings.Contains(err.Error(), "1 of 1 codenames failed") {
+		t.Fatalf("denied index read: run returned %v", err)
+	}
+	if puts := fake.putsSeen(); len(puts) != 0 {
+		t.Fatalf("denied index read wrote %v", puts)
 	}
 }
 
@@ -536,7 +743,7 @@ func TestRunS3RepositoryFallsBackToPreviousState(t *testing.T) {
 	}
 	fake.put("dists/trixie/main/.debrepo.old.zst", state)
 	fake.put("dists/trixie/main/.debrepo.zst", []byte("not zstd"))
-	fake.resetGets()
+	fake.resetSeen()
 
 	repo, err = openRepo(ctx, "s3://repo", flags)
 	if err != nil {

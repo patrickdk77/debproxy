@@ -42,6 +42,20 @@ type repoFS interface {
 	// rotate moves rel to old, replacing old; a missing rel is not an
 	// error.
 	rotate(ctx context.Context, rel, old string) error
+	// stat reports whether rel is present and its size, without reading
+	// it.
+	stat(ctx context.Context, rel string) (size int64, present bool, err error)
+}
+
+// repoSource is a repoFS as the publish package reads one.
+type repoSource struct{ repoFS }
+
+func (r repoSource) Open(ctx context.Context, rel string) (io.ReadCloser, error) {
+	return r.open(ctx, rel)
+}
+
+func (r repoSource) Stat(ctx context.Context, rel string) (int64, bool, error) {
+	return r.stat(ctx, rel)
 }
 
 // s3Flags are the connection settings for an s3:// repository root.
@@ -115,6 +129,17 @@ func (l localRepo) openSeekable(_ context.Context, rel string) (io.ReadSeekClose
 	return os.Open(l.full(rel))
 }
 
+func (l localRepo) stat(_ context.Context, rel string) (int64, bool, error) {
+	fi, err := os.Stat(l.full(rel))
+	if errors.Is(err, fs.ErrNotExist) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return fi.Size(), true, nil
+}
+
 func (l localRepo) rotate(_ context.Context, rel, old string) error {
 	err := os.Rename(l.full(rel), l.full(old))
 	if errors.Is(err, fs.ErrNotExist) {
@@ -154,6 +179,8 @@ func (l localRepo) WriteFile(_ context.Context, relPath string, r io.Reader, _ i
 type s3Repo struct {
 	store *s3store.Store
 	files []storage.FileInfo
+	// sizes holds the size of every listed file by path.
+	sizes map[string]int64
 }
 
 // parseS3Dir splits s3://[key:secret@]bucket[/prefix] into its parts. The
@@ -232,7 +259,11 @@ func openS3Repo(ctx context.Context, dir string, flags s3Flags) (*s3Repo, error)
 		}
 		files = append(files, f)
 	}
-	return &s3Repo{store: store, files: files}, nil
+	sizes := make(map[string]int64, len(files))
+	for _, f := range files {
+		sizes[f.Path] = f.Size
+	}
+	return &s3Repo{store: store, files: files, sizes: sizes}, nil
 }
 
 func (s *s3Repo) subdirs(_ context.Context, dir string) ([]string, error) {
@@ -265,14 +296,26 @@ func (s *s3Repo) walk(_ context.Context, dir, suffix string, fn func(rel string,
 	return nil
 }
 
+// open streams an object. The store reports a denied GetObject as
+// missing; for a key the listing holds, that is a read failure, not an
+// absence.
 func (s *s3Repo) open(ctx context.Context, rel string) (io.ReadCloser, error) {
-	return s.store.OpenPublished(ctx, rel)
+	rc, err := s.store.OpenPublished(ctx, rel)
+	if errors.Is(err, fs.ErrNotExist) && s.listed(rel) {
+		return nil, fmt.Errorf("%w: %s: the store reports it missing or denied", errUnreadable, rel)
+	}
+	return rc, err
+}
+
+func (s *s3Repo) listed(rel string) bool {
+	_, ok := s.sizes[rel]
+	return ok
 }
 
 // openSeekable downloads the object once into a temporary file, which is
 // removed when the returned file is closed.
 func (s *s3Repo) openSeekable(ctx context.Context, rel string) (io.ReadSeekCloser, error) {
-	rc, err := s.store.OpenPublished(ctx, rel)
+	rc, err := s.open(ctx, rel)
 	if err != nil {
 		return nil, err
 	}
@@ -304,7 +347,7 @@ func (t *tempFile) Close() error {
 
 // rotate copies rel to old; S3 has no rename.
 func (s *s3Repo) rotate(ctx context.Context, rel, old string) error {
-	rc, err := s.store.OpenPublished(ctx, rel)
+	rc, err := s.open(ctx, rel)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
@@ -317,6 +360,11 @@ func (s *s3Repo) rotate(ctx context.Context, rel, old string) error {
 		return err
 	}
 	return s.store.WriteFile(ctx, old, bytes.NewReader(data), int64(len(data)))
+}
+
+func (s *s3Repo) stat(_ context.Context, rel string) (int64, bool, error) {
+	size, ok := s.sizes[rel]
+	return size, ok, nil
 }
 
 func (s *s3Repo) WriteFile(ctx context.Context, relPath string, r io.Reader, size int64) error {
