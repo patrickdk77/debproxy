@@ -85,7 +85,7 @@ since a read of such a key would go to the cleaned path.
           *.dsc              <-- source packages may be at any depth under source/
           *.orig.tar.*
           *.debian.tar.*
-          Sources            <-- written by debrepo (if .dsc files are present)
+          Sources            <-- written by debrepo (if a complete .dsc is present)
           Sources.gz         <-- written by debrepo
           Sources.xz         <-- written by debrepo
           Sources.zst        <-- written by debrepo
@@ -95,7 +95,7 @@ since a read of such a key would go to the cleaned path.
           Packages.xz        <-- written by debrepo
           Packages.zst       <-- written by debrepo
         .debrepo.zst         <-- binary state (written by debrepo)
-        .debrepo-src.zst     <-- source state (written by debrepo, if source/ exists)
+        .debrepo-src.zst     <-- source state (written by debrepo)
         .debrepo.old.zst     <-- previous binary state (fallback)
         .debrepo-src.old.zst <-- previous source state (fallback)
   pool/
@@ -111,8 +111,9 @@ since a read of such a key would go to the cleaned path.
 For each `<codename>` found under `dists/`, debrepo writes:
 
 - `dists/<codename>/<component>/binary-<arch>/Packages` (plain, .gz, .xz, .zst)
-- `dists/<codename>/<component>/source/Sources` (plain, .gz, .xz, .zst)  -- only
-  written for components that contain at least one `.dsc` file
+- `dists/<codename>/<component>/source/Sources` (plain, .gz, .xz, .zst), only
+  for components with at least one `.dsc` whose files are all present and
+  match (see below)
 - `dists/<codename>/Release`
 - `dists/<codename>/InRelease` (inline-signed)
 - `dists/<codename>/Release.gpg` (detached signature)
@@ -120,6 +121,37 @@ For each `<codename>` found under `dists/`, debrepo writes:
 Plain `Packages`/`Sources` files are written alongside compressed variants so the
 repository can be served by any standard webserver without special decompression
 middleware.
+
+## Source packages
+
+debrepo lists a `.dsc` in `Sources` only when every file it names sits next
+to it and matches. The `.dsc` must have the `Format`, `Source`, `Version`,
+`Files`, `Checksums-Sha1` and `Checksums-Sha256` fields dsc(5) requires.
+Its own name and every checksum line must be in the form dpkg accepts:
+lower-case hex digests, decimal sizes, and file names made of dpkg's
+characters with no directory part. Every checksum field must list the same
+file names with the same sizes. dpkg ignores `Checksums-Sha512`, but
+debrepo checks it like the others when it is present. debrepo first
+checks that each file is present with the listed size, then reads each one
+and compares every digest the `.dsc` gives for it. A symlinked file is
+checked through to its target.
+
+When a file is missing or does not match, or the fields disagree, debrepo
+skips the `.dsc` with a warning and checks it again on the next run. A
+source package therefore appears once its orig and debian tarballs are
+uploaded and complete. A file that is there but cannot be read, such as one
+a bucket policy denies, fails the codename, the same as an unreadable
+`.deb`.
+
+The source state records the size and modification time of every file a
+`.dsc` lists. While the `.dsc` and its files keep their size and
+modification time, debrepo does not read them again. When one of them
+changes or goes away, debrepo checks the whole `.dsc` again and drops it
+from `Sources` if its files no longer match. When that leaves a component
+with no `.dsc`, `Release` stops listing its `Sources`, but debrepo does not
+delete the `Sources` files already on disk. A file replaced by one with
+the same size and modification time goes unnoticed, as a `.deb` would. Run
+with `-force` to check every file again.
 
 ## Architecture discovery
 

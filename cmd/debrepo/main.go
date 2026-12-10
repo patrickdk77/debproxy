@@ -16,11 +16,13 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"hash"
 	"io"
 	"io/fs"
 	"log/slog"
 	"os"
 	"path"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -227,8 +229,13 @@ func processCodename(ctx context.Context, repo repoFS, codenamePath, codename st
 		srcDir := compPath + "/source"
 		srcPrefix := srcDir + "/"
 		srcDiskFiles := make(map[string]diskEntry)
-		if err := repo.walk(ctx, srcDir, ".dsc", func(rel string, size int64, mtime time.Time) {
-			srcDiskFiles[srcPrefix+rel] = newDiskEntry(size, mtime)
+		srcAllFiles := make(map[string]diskEntry)
+		if err := repo.walk(ctx, srcDir, "", func(rel string, size int64, mtime time.Time) {
+			de := newDiskEntry(size, mtime)
+			srcAllFiles[srcPrefix+rel] = de
+			if strings.HasSuffix(rel, ".dsc") {
+				srcDiskFiles[srcPrefix+rel] = de
+			}
 		}); err != nil {
 			return fmt.Errorf("walk %s: %w", srcDir, err)
 		}
@@ -237,7 +244,7 @@ func processCodename(ctx context.Context, repo repoFS, codenamePath, codename st
 		if !force && len(srcDiskFiles) > 0 {
 			var err error
 			srcParas, err = loadState(ctx, repo, compPath, ".debrepo-src")
-			if err != nil {
+			if err != nil && !errors.Is(err, fs.ErrNotExist) {
 				slog.Warn("load source state failed, starting fresh", "component", comp, "err", err)
 			}
 		}
@@ -255,6 +262,11 @@ func processCodename(ctx context.Context, repo repoFS, codenamePath, codename st
 			}
 			if de.mtime != p.Get("X-Mtime") || strconv.FormatInt(de.size, 10) != p.Get("X-DscSize") {
 				slog.Info("reprocessing modified source package", "component", comp, "file", dscKey)
+				srcModifiedCount++
+				continue
+			}
+			if files := p.Get("X-Files"); files == "" || files != sourceFilesState(path.Dir(dscKey), stateFileNames(files), srcAllFiles) {
+				slog.Info("reprocessing source package whose files changed", "component", comp, "file", dscKey)
 				srcModifiedCount++
 				continue
 			}
@@ -278,7 +290,7 @@ func processCodename(ctx context.Context, repo repoFS, codenamePath, codename st
 		srcNewCount := 0
 		for _, dscKey := range srcToProcess {
 			relPath := strings.TrimPrefix(dscKey, srcPrefix)
-			para, err := processDsc(ctx, repo, dscKey, codename, comp, relPath)
+			para, err := processDsc(ctx, repo, dscKey, codename, comp, relPath, srcAllFiles)
 			if errors.Is(err, errUnreadable) {
 				return fmt.Errorf("component %s: %w", comp, err)
 			}
@@ -532,7 +544,15 @@ func renderStanza(p *apt.Paragraph) (string, error) {
 
 // processDsc builds a Sources stanza paragraph from the .dsc file at dscPath,
 // whose path relative to the component's source directory is relPath.
-func processDsc(ctx context.Context, repo repoFS, dscPath, codename, comp, relPath string) (*apt.Paragraph, error) {
+// The .dsc must have the fields dsc(5) requires, in the form dpkg accepts,
+// and every file it lists must be present next to it and match its size
+// and every digest the .dsc gives; otherwise the .dsc is an ordinary error
+// and is skipped until its files match. The stanza records the size and
+// mtime of those files, as listed, in X-Files.
+func processDsc(ctx context.Context, repo repoFS, dscPath, codename, comp, relPath string, listed map[string]diskEntry) (*apt.Paragraph, error) {
+	if !dscFileName.MatchString(path.Base(dscPath)) {
+		return nil, fmt.Errorf("%q is not a file name dpkg accepts", path.Base(dscPath))
+	}
 	rc, err := repo.open(ctx, dscPath)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s: %w", errUnreadable, dscPath, err)
@@ -555,6 +575,47 @@ func processDsc(ctx context.Context, repo repoFS, dscPath, codename, comp, relPa
 	sourceName := ctrl.Get("Source")
 	if sourceName == "" {
 		return nil, fmt.Errorf("no Source field in %s", dscPath)
+	}
+	for _, field := range []string{"Format", "Version"} {
+		if ctrl.Get(field) == "" {
+			return nil, fmt.Errorf("no %s field in %s", field, dscPath)
+		}
+	}
+	for _, k := range ctrl.Keys() {
+		for _, line := range strings.Split(ctrl.Get(k), "\n")[1:] {
+			if strings.TrimRightFunc(line, dpkgSpace) == "" {
+				return nil, fmt.Errorf("blank continuation line in %s of %s", k, dscPath)
+			}
+		}
+	}
+
+	files, err := dscFiles(ctrl)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", dscPath, err)
+	}
+	dscDir := path.Dir(dscPath)
+	for _, f := range files {
+		rel := dscDir + "/" + f.name
+		if _, ok := listed[rel]; !ok {
+			return nil, fmt.Errorf("%s is missing", rel)
+		}
+		size, present, err := repo.stat(ctx, rel)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %s: %w", errUnreadable, rel, err)
+		}
+		if !present {
+			return nil, fmt.Errorf("%s is missing", rel)
+		}
+		if size != f.size {
+			return nil, fmt.Errorf("%s has size %d, the .dsc lists %d", rel, size, f.size)
+		}
+	}
+	names := make([]string, len(files))
+	for i, f := range files {
+		if err := checkSourceFile(ctx, repo, dscDir, f); err != nil {
+			return nil, err
+		}
+		names[i] = f.name
 	}
 
 	dscMD5, dscSHA1, dscSHA256 := dscChecksums(data)
@@ -592,8 +653,185 @@ func processDsc(ctx context.Context, repo repoFS, dscPath, codename, comp, relPa
 			out.Set(field.name, existing+"\n"+entry)
 		}
 	}
+	out.Set("X-Files", sourceFilesState(dscDir, names, listed))
 
 	return out, nil
+}
+
+// dscFile is one file a .dsc lists: its size and the digest each checksum
+// field gives for it.
+type dscFile struct {
+	name string
+	size int64
+	sums map[string]string
+}
+
+// dscChecksumFields are the .dsc fields that list files, with the hash
+// each one carries.
+var dscChecksumFields = []struct {
+	field   string
+	newHash func() hash.Hash
+	hexLen  int
+}{
+	{"Files", md5.New, 32},
+	{"Checksums-Sha1", sha1.New, 40},
+	{"Checksums-Sha256", sha256.New, 64},
+	{"Checksums-Sha512", sha512.New, 128},
+}
+
+// dpkgSpace reports whether dpkg's checksum line pattern counts r as
+// whitespace.
+func dpkgSpace(r rune) bool {
+	switch r {
+	case ' ', '\t', '\r', '\f', '\v':
+		return true
+	}
+	return false
+}
+
+// dscFileName is the file name form dpkg accepts in a .dsc.
+var dscFileName = regexp.MustCompile(`^[0-9a-zA-Z][-+:.,=0-9a-zA-Z_~]+$`)
+
+// dscFiles returns the files ctrl lists. ctrl must have the checksum
+// fields dsc(5) requires, each line in the form dpkg accepts, and every
+// checksum field must list the same file names with the same sizes, each
+// name once.
+func dscFiles(ctrl *apt.Paragraph) ([]dscFile, error) {
+	for _, field := range []string{"Files", "Checksums-Sha1", "Checksums-Sha256"} {
+		if !ctrl.Has(field) {
+			return nil, fmt.Errorf("has no %s field", field)
+		}
+	}
+	var files []dscFile
+	index := map[string]int{}
+	firstField := ""
+	for _, cf := range dscChecksumFields {
+		if !ctrl.Has(cf.field) {
+			continue
+		}
+		seen := map[string]bool{}
+		for lineNo, line := range strings.Split(ctrl.Get(cf.field), "\n") {
+			if lineNo > 0 && strings.TrimRightFunc(line, dpkgSpace) == "." {
+				continue
+			}
+			line = strings.TrimLeft(line, " ")
+			if line == "" {
+				continue
+			}
+			parts := strings.FieldsFunc(line, dpkgSpace)
+			if dpkgSpace(rune(line[0])) || len(parts) != 3 {
+				return nil, fmt.Errorf("%s: malformed line %q", cf.field, line)
+			}
+			size, err := strconv.ParseInt(parts[1], 10, 64)
+			if err != nil || strings.Trim(parts[1], "0123456789") != "" {
+				return nil, fmt.Errorf("%s: bad size in %q", cf.field, line)
+			}
+			name := parts[2]
+			if !dscFileName.MatchString(name) {
+				return nil, fmt.Errorf("%s: %q is not a file name", cf.field, name)
+			}
+			if digest := parts[0]; len(digest) != cf.hexLen || strings.Trim(digest, "0123456789abcdef") != "" {
+				return nil, fmt.Errorf("%s: bad digest in %q", cf.field, line)
+			}
+			if seen[name] {
+				return nil, fmt.Errorf("%s lists %s twice", cf.field, name)
+			}
+			seen[name] = true
+			i, ok := index[name]
+			switch {
+			case !ok && firstField != "":
+				return nil, fmt.Errorf("%s lists %s, %s does not", cf.field, name, firstField)
+			case !ok:
+				i = len(files)
+				index[name] = i
+				files = append(files, dscFile{name: name, size: size, sums: map[string]string{}})
+			case files[i].size != size:
+				return nil, fmt.Errorf("%s gives %s size %d, %s gives %d", cf.field, name, size, firstField, files[i].size)
+			}
+			files[i].sums[cf.field] = parts[0]
+		}
+		if firstField != "" && len(seen) != len(files) {
+			return nil, fmt.Errorf("%s does not list every file %s lists", cf.field, firstField)
+		}
+		if firstField == "" {
+			firstField = cf.field
+		}
+	}
+	if len(files) == 0 {
+		return nil, errors.New("lists no files")
+	}
+	return files, nil
+}
+
+// checkSourceFile reads f from dir and compares it with the size and every
+// digest the .dsc gives. A file that is gone or does not match is an
+// ordinary error; one that cannot be read is errUnreadable.
+func checkSourceFile(ctx context.Context, repo repoFS, dir string, f dscFile) error {
+	rel := dir + "/" + f.name
+	rc, err := repo.open(ctx, rel)
+	if errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("%s is missing", rel)
+	}
+	if errors.Is(err, errUnreadable) {
+		return err
+	}
+	if err != nil {
+		return fmt.Errorf("%w: %s: %w", errUnreadable, rel, err)
+	}
+	defer rc.Close()
+
+	type sum struct {
+		field, want string
+		h           hash.Hash
+	}
+	var sums []sum
+	var ws []io.Writer
+	for _, cf := range dscChecksumFields {
+		if want, ok := f.sums[cf.field]; ok {
+			h := cf.newHash()
+			sums = append(sums, sum{cf.field, want, h})
+			ws = append(ws, h)
+		}
+	}
+	n, err := io.Copy(io.MultiWriter(ws...), io.LimitReader(rc, f.size+1))
+	if err != nil {
+		return fmt.Errorf("%w: %s: %w", errUnreadable, rel, err)
+	}
+	if n != f.size {
+		return fmt.Errorf("%s is not the size the .dsc lists, %d", rel, f.size)
+	}
+	for _, s := range sums {
+		if hex.EncodeToString(s.h.Sum(nil)) != s.want {
+			return fmt.Errorf("%s does not match its %s entry", rel, s.field)
+		}
+	}
+	return nil
+}
+
+// sourceFilesState records the size and mtime of each named file in dir,
+// so a later run sees when a file a .dsc lists changes or goes away.
+func sourceFilesState(dir string, names []string, listed map[string]diskEntry) string {
+	var b strings.Builder
+	for _, name := range names {
+		b.WriteString("\n" + name)
+		if de, ok := listed[dir+"/"+name]; ok {
+			fmt.Fprintf(&b, " %d %s", de.size, de.mtime)
+		} else {
+			b.WriteString(" missing")
+		}
+	}
+	return b.String()
+}
+
+// stateFileNames returns the file names in a value sourceFilesState wrote.
+func stateFileNames(state string) []string {
+	var names []string
+	for _, line := range strings.Split(state, "\n") {
+		if f := strings.Fields(line); len(f) > 0 {
+			names = append(names, f[0])
+		}
+	}
+	return names
 }
 
 func dscChecksums(data []byte) (md5hex, sha1hex, sha256hex string) {

@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/md5"
+	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -23,15 +25,56 @@ import (
 	"github.com/debproxy/debproxy/internal/storage"
 )
 
-// dscBody is a minimal source package description; debrepo appends the
-// .dsc's own checksum line to its Files field.
-const dscBody = "Source: hello\nVersion: 1.0\nMaintainer: T <t@example.com>\nFiles:\n d41d8cd98f00b204e9800998ecf8427e 0 hello_1.0.tar.gz\n"
+// srcFile is one file of a source package.
+type srcFile struct {
+	name string
+	data []byte
+}
+
+// srcFiles are the files dscBody lists.
+var srcFiles = []srcFile{
+	{"hello_1.0.orig.tar.gz", []byte("upstream source\n")},
+	{"hello_1.0-1.debian.tar.xz", []byte("debian directory\n")},
+}
+
+const (
+	srcDirPath = "dists/trixie/main/source"
+	dscName    = "hello_1.0-1.dsc"
+	dscHead    = "Format: 3.0 (quilt)\nSource: hello\nVersion: 1.0-1\nMaintainer: T <t@example.com>\n"
+)
+
+func md5Of(b []byte) []byte    { s := md5.Sum(b); return s[:] }
+func sha1Of(b []byte) []byte   { s := sha1.Sum(b); return s[:] }
+func sha256Of(b []byte) []byte { s := sha256.Sum256(b); return s[:] }
+
+// dscField renders one checksum field of a .dsc listing files.
+func dscField(name string, sum func([]byte) []byte, files ...srcFile) string {
+	out := name + ":\n"
+	for _, f := range files {
+		out += fmt.Sprintf(" %x %d %s\n", sum(f.data), len(f.data), f.name)
+	}
+	return out
+}
+
+// dscBody is a source package description listing srcFiles; debrepo
+// appends the .dsc's own checksum line to its checksum fields.
+var dscBody = dscHead + dscField("Checksums-Sha1", sha1Of, srcFiles...) +
+	dscField("Checksums-Sha256", sha256Of, srcFiles...) + dscField("Files", md5Of, srcFiles...)
+
+// writeSourceLocal writes dscBody and the files it lists under root.
+func writeSourceLocal(t *testing.T, root string) {
+	t.Helper()
+	writeLocal(t, root, srcDirPath+"/"+dscName, []byte(dscBody))
+	for _, f := range srcFiles {
+		writeLocal(t, root, srcDirPath+"/"+f.name, f.data)
+	}
+}
 
 func checkSources(t *testing.T, repo repoFS) {
 	t.Helper()
-	sources := string(readRepoFile(t, repo, "dists/trixie/main/source/Sources"))
+	sources := string(readRepoFile(t, repo, srcDirPath+"/Sources"))
 	sum := md5.Sum([]byte(dscBody))
-	own := fmt.Sprintf("%s %d hello_1.0.dsc\n", hex.EncodeToString(sum[:]), len(dscBody))
+	own := fmt.Sprintf("%s %d %s\n", hex.EncodeToString(sum[:]), len(dscBody), dscName)
 	if !strings.Contains(sources, "Package: hello\n") || !strings.Contains(sources, "Directory: dists/trixie/main/source\n") || !strings.Contains(sources, own) {
 		t.Fatalf("Sources lacks the hello entry, its Directory or its own line %q:\n%s", own, sources)
 	}
@@ -171,7 +214,7 @@ func TestRunLocalRepository(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeLocal(t, root, "pool/main/w/world/world_2.0_amd64.deb", buildTestDeb(t, "world", "2.0", "amd64"))
-	writeLocal(t, root, "dists/trixie/main/source/hello_1.0.dsc", []byte(dscBody))
+	writeSourceLocal(t, root)
 	repo := localRepo{root: root}
 
 	if err := run(ctx, repo, "myorg", "MyOrg", "myorg", false, key); err != nil {
@@ -440,7 +483,10 @@ func TestRunS3Repository(t *testing.T) {
 	fake.put(helloKey, buildTestDeb(t, "hello", "1.0", "amd64"))
 	fake.put("debian/dists/trixie/main/binary-amd64/", nil)
 	fake.put("debian/pool/main/w/world/world_2.0_amd64.deb", buildTestDeb(t, "world", "2.0", "amd64"))
-	fake.put("debian/dists/trixie/main/source/hello_1.0.dsc", []byte(dscBody))
+	fake.put("debian/"+srcDirPath+"/"+dscName, []byte(dscBody))
+	for _, f := range srcFiles {
+		fake.put("debian/"+srcDirPath+"/"+f.name, f.data)
+	}
 	// A sibling prefix that shares the name is another repository.
 	fake.put("debian-old/dists/bookworm/main/deb/old_1.0_amd64.deb", buildTestDeb(t, "old", "1.0", "amd64"))
 	flags := s3Flags{region: "us-east-1", endpoint: fake.srv.URL, pathStyle: true}
@@ -483,7 +529,7 @@ func TestRunS3Repository(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, k := range fake.getsSeen() {
-		if strings.HasSuffix(k, ".deb") {
+		if strings.HasSuffix(k, ".deb") || strings.HasPrefix(k, "debian/"+srcDirPath+"/hello_") {
 			t.Fatalf("unchanged package downloaded again: %s", k)
 		}
 	}

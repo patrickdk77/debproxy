@@ -112,6 +112,11 @@ func (l localRepo) walk(_ context.Context, dir, suffix string, fn func(rel strin
 		if warnWalkErr(dir, p, err) {
 			return nil
 		}
+		if info != nil && info.Mode()&os.ModeSymlink != 0 {
+			if target, err := os.Stat(p); err == nil {
+				info = target
+			}
+		}
 		if info == nil || info.IsDir() || !strings.HasSuffix(info.Name(), suffix) {
 			return nil
 		}
