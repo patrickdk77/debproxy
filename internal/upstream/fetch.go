@@ -50,6 +50,13 @@ type Index struct {
 	Release          *apt.Release
 	ByArch           map[string][]apt.RawPkg
 	HasStaleMismatch bool // true if any arch fell back to stale due to a digest mismatch
+	// Stale is true when the index is not the upstream's current data: a
+	// cached copy served after a failed fetch or while another replica
+	// holds the fetch lock, one with at least one arch served from a
+	// cached copy after its download failed or did not match the
+	// Release's digest, or with at least one served arch missing because
+	// its data could not be fetched or did not match that digest.
+	Stale bool
 }
 
 func (f *Fetcher) base() string {
@@ -185,6 +192,32 @@ func releaseListsSources(rel *apt.Release, components []string) bool {
 	return false
 }
 
+// sourcesUnchanged reports whether every component's Sources index in rel
+// has the digest it has in srcsRel, the Release a cached Sources list was
+// fetched under. A component that lists Sources in neither is unchanged.
+func sourcesUnchanged(srcsRel, rel *apt.Release, components []string) bool {
+	if srcsRel == nil || rel == nil {
+		return false
+	}
+	for _, component := range components {
+		base := component + "/source/"
+		listed, same := false, false
+		for _, v := range srcVariants {
+			newEntry, inNew := rel.Files[base+v.ext]
+			oldEntry, inOld := srcsRel.Files[base+v.ext]
+			listed = listed || inNew || inOld
+			if inNew && inOld && sameDigest(newEntry, oldEntry) {
+				same = true
+				break
+			}
+		}
+		if listed && !same {
+			return false
+		}
+	}
+	return true
+}
+
 // fastFallbackTimeout bounds a single fetch attempt when BOTH a stale-but-
 // usable comparison entry is already in hand (see cachedForComparison/
 // srcsCachedForComparison) AND a real client HTTP request is synchronously
@@ -251,7 +284,7 @@ func (f *Fetcher) fetchIndex(ctx context.Context) (*Index, error) {
 	// Fast path: cache entry still fresh per Cache-Control.
 	if f.cache != nil {
 		if cached, ok := f.cache.get(cacheKey); ok && time.Now().Before(cached.expires) {
-			return &Index{Release: cached.release, ByArch: cached.archPkgs}, nil
+			return &Index{Release: cached.release, ByArch: cached.archPkgs, Stale: !cached.archsComplete}, nil
 		}
 		// Shared-cache fast path: another replica may have already refreshed
 		// Valkey more recently than our local copy (or we have no local copy
@@ -292,7 +325,7 @@ func (f *Fetcher) fetchIndex(ctx context.Context) (*Index, error) {
 			// single-fetcher exclusivity on a cold-start race.
 			if cachedEntry != nil {
 				slog.Debug("upstream index: another replica is fetching, serving stale comparison basis", "upstream", f.src.Name, "suite", f.src.Suite, "component", f.componentKey())
-				return &Index{Release: cachedEntry.release, ByArch: cachedEntry.archPkgs}, nil
+				return &Index{Release: cachedEntry.release, ByArch: cachedEntry.archPkgs, Stale: true}, nil
 			}
 		} else {
 			defer stopLock()
@@ -315,7 +348,7 @@ func (f *Fetcher) fetchIndex(ctx context.Context) (*Index, error) {
 	if err != nil {
 		// All retries exhausted  --  serve stale cached data rather than failing hard.
 		if cachedEntry != nil {
-			return &Index{Release: cachedEntry.release, ByArch: cachedEntry.archPkgs}, nil
+			return &Index{Release: cachedEntry.release, ByArch: cachedEntry.archPkgs, Stale: true}, nil
 		}
 		return nil, err
 	}
@@ -356,7 +389,8 @@ func (f *Fetcher) fetchIndex(ctx context.Context) (*Index, error) {
 	}
 
 	archPkgs := make(map[string][]apt.RawPkg, len(archs))
-	var hasStaleMismatch bool
+	var hasStaleMismatch, hasStaleFallback bool
+	var cachedArchs []string
 	archsComplete := true
 	for _, arch := range archs {
 		// fetchCtx: bounded when a stale fallback exists for this upstream at
@@ -370,17 +404,14 @@ func (f *Fetcher) fetchIndex(ctx context.Context) (*Index, error) {
 					if errors.Is(err, ErrDigestMismatch) {
 						slog.Warn("transient digest mismatch (CDN/mirror inconsistency), serving stale packages",
 							"upstream", f.src.Name, "suite", f.src.Suite, "arch", arch, "err", err)
-						// Force cache expiry so the next fetch re-validates upstream
-						// instead of returning this stale entry as "still fresh".
-						if f.cache != nil {
-							f.cache.expire(cacheKey)
-						}
 						hasStaleMismatch = true
 					} else {
 						slog.Warn("fetch failed, serving stale packages",
 							"upstream", f.src.Name, "suite", f.src.Suite, "arch", arch, "err", err)
+						hasStaleFallback = true
 					}
 					archPkgs[arch] = stale
+					cachedArchs = append(cachedArchs, arch)
 					continue
 				}
 			}
@@ -410,26 +441,61 @@ func (f *Fetcher) fetchIndex(ctx context.Context) (*Index, error) {
 		archPkgs[arch] = paras
 	}
 
+	// An arch served from the cached copy was not downloaded under rel, so
+	// the entry pairs that copy with the Packages digests of the Release
+	// it was downloaded under: fetchPackagesMaybeReuse then finds that
+	// arch changed against the next Release and downloads it again, and
+	// reuses the arches that were downloaded. Such an entry, like an
+	// incomplete one, carries no etag, lastMod or expires, so the next call
+	// fetches InRelease in full rather than serving or revalidating it. An
+	// incomplete entry is kept
+	// locally but not published: Valkey's meta does not record
+	// completeness, so a peer would adopt it as complete.
 	if f.cache != nil {
 		entry := &indexCacheEntry{
 			release:       rel,
 			archPkgs:      archPkgs,
 			archsComplete: archsComplete,
 		}
-		if resp != nil {
+		if hasStaleMismatch || hasStaleFallback {
+			entry.release = releaseWithCachedPackages(rel, cachedEntry.release, f.src.Component, cachedArchs)
+		} else if archsComplete && resp != nil {
 			entry.etag = resp.Header.Get("ETag")
 			entry.lastMod = resp.Header.Get("Last-Modified")
 			entry.expires = parseExpiry(resp)
-		} else {
+		} else if archsComplete {
 			entry.expires = time.Now().Add(5 * time.Minute)
 		}
 		f.cache.store(cacheKey, entry)
-		if f.cache.valkey != nil {
+		if f.cache.valkey != nil && archsComplete {
 			f.cache.publishToValkey(ctx, f.src.Name, f.src.Suite, f.componentKey(), entry)
 		}
 	}
 
-	return &Index{Release: rel, ByArch: archPkgs, HasStaleMismatch: hasStaleMismatch}, nil
+	return &Index{Release: rel, ByArch: archPkgs, HasStaleMismatch: hasStaleMismatch, Stale: hasStaleFallback || hasStaleMismatch || !archsComplete}, nil
+}
+
+func releaseWithCachedPackages(rel, cached *apt.Release, components, archs []string) *apt.Release {
+	out := *rel
+	out.Files = make(map[string]apt.FileEntry, len(rel.Files))
+	for path, entry := range rel.Files {
+		out.Files[path] = entry
+	}
+	for _, component := range components {
+		for _, arch := range archs {
+			for _, v := range pkgVariants {
+				path := component + "/binary-" + arch + "/" + v.ext
+				if cached != nil {
+					if entry, ok := cached.Files[path]; ok {
+						out.Files[path] = entry
+						continue
+					}
+				}
+				delete(out.Files, path)
+			}
+		}
+	}
+	return &out
 }
 
 // AdoptFromValkeyOutright serves this upstream's index straight from the
@@ -469,6 +535,9 @@ func (f *Fetcher) AdoptSourcesFromValkeyOutright(ctx context.Context) ([]apt.Raw
 	cacheKey := f.cacheKey()
 	cached, ok := f.srcsCachedForComparison(ctx, cacheKey)
 	if !ok || cached.srcsRelease == nil {
+		return nil, false
+	}
+	if current, ok := f.ReleaseOnly(ctx); !ok || !sourcesUnchanged(cached.srcsRelease, current, f.src.Component) {
 		return nil, false
 	}
 	// A nil srcs is only a real miss when the cached Release itself lists a
@@ -795,6 +864,7 @@ func (f *Fetcher) fetchPackagesMaybeReuse(ctx context.Context, rel *apt.Release,
 		}
 	}
 
+	digestFailed := false
 	for _, v := range pkgVariants {
 		relPath := base + v.ext
 		entry, ok := rel.Files[relPath]
@@ -822,6 +892,7 @@ func (f *Fetcher) fetchPackagesMaybeReuse(ctx context.Context, rel *apt.Release,
 		}
 		if err := entry.Hashes().Verify(data); err != nil {
 			slog.Warn("Packages variant hash mismatch, trying next", "url", f.distsURL(relPath), "err", err, "arch", arch)
+			digestFailed = true
 			continue
 		}
 		r, err := v.decomp(data)
@@ -835,6 +906,9 @@ func (f *Fetcher) fetchPackagesMaybeReuse(ctx context.Context, rel *apt.Release,
 		return apt.ParsePackageRaws(boundedReader(r))
 	}
 
+	if digestFailed {
+		return nil, fmt.Errorf("%w: no usable Packages variant under %s", ErrDigestMismatch, f.distsURL(base))
+	}
 	return nil, nil
 }
 
@@ -1050,14 +1124,23 @@ func (f *Fetcher) srcsCachedForComparison(ctx context.Context, cacheKey string) 
 // component. Returns nil, nil when no Sources index is listed in the Release.
 // Source packages the upstream's filter rejects are dropped from the result.
 func (f *Fetcher) FetchSources(ctx context.Context) ([]apt.RawSrc, error) {
-	srcs, err := f.fetchSources(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return filterSources(srcs, f.src.Filter), nil
+	srcs, _, err := f.FetchSourcesStale(ctx)
+	return srcs, err
 }
 
-func (f *Fetcher) fetchSources(ctx context.Context) ([]apt.RawSrc, error) {
+// FetchSourcesStale is FetchSources plus whether srcs is not the upstream's
+// current Sources. stale is true for a cached list served after the
+// InRelease fetch or the Sources download failed, and for a list missing a
+// component whose listed Sources could not be used.
+func (f *Fetcher) FetchSourcesStale(ctx context.Context) (srcs []apt.RawSrc, stale bool, err error) {
+	srcs, stale, err = f.fetchSources(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	return filterSources(srcs, f.src.Filter), stale, nil
+}
+
+func (f *Fetcher) fetchSources(ctx context.Context) ([]apt.RawSrc, bool, error) {
 	cacheKey := f.cacheKey()
 
 	// Shared-cache fast path: another replica may have already refreshed
@@ -1066,7 +1149,7 @@ func (f *Fetcher) fetchSources(ctx context.Context) ([]apt.RawSrc, error) {
 	if f.cache != nil && f.cache.valkey != nil {
 		if srcs, ok := f.cache.adoptSrcsFromValkey(ctx, cacheKey, f.src.Name, f.src.Suite, f.componentKey(), f.src.Component); ok {
 			slog.Debug("upstream Sources adopted from valkey (FetchSources fast path)", "upstream", f.src.Name, "suite", f.src.Suite, "component", f.componentKey())
-			return srcs, nil
+			return srcs, false, nil
 		}
 	}
 
@@ -1085,9 +1168,9 @@ func (f *Fetcher) fetchSources(ctx context.Context) ([]apt.RawSrc, error) {
 		} else if !acquired {
 			// Another replica is already fetching -- serve local stale srcs
 			// if we have any rather than duplicate the request.
-			if cachedEntry != nil && cachedEntry.srcs != nil {
+			if current, ok := f.ReleaseOnly(ctx); ok && cachedEntry != nil && cachedEntry.srcs != nil && sourcesUnchanged(cachedEntry.srcsRelease, current, f.src.Component) {
 				slog.Debug("upstream Sources: another replica is fetching, serving stale comparison basis", "upstream", f.src.Name, "suite", f.src.Suite, "component", f.componentKey())
-				return cachedEntry.srcs, nil
+				return cachedEntry.srcs, false, nil
 			}
 		} else {
 			defer stopLock()
@@ -1111,64 +1194,53 @@ func (f *Fetcher) fetchSources(ctx context.Context) ([]apt.RawSrc, error) {
 		// conditional-GET itself timed out, even though nothing about that
 		// copy's own content is actually in question.
 		if haveSrcsFallback {
-			return cachedEntry.srcs, nil
+			return cachedEntry.srcs, true, nil
 		}
-		return nil, err
+		return nil, false, err
 	}
 
 	var rel *apt.Release
 	if resp != nil && resp.StatusCode == http.StatusNotModified {
-		// InRelease unchanged  -- return cached srcs if available.
-		if cachedEntry != nil && cachedEntry.srcs != nil {
-			return cachedEntry.srcs, nil
-		}
-		if cachedEntry != nil {
+		if cachedEntry != nil && cachedEntry.release != nil {
 			rel = cachedEntry.release
+		} else if releaseBody, _, err = f.fetchVerifiedReleaseFull(fetchCtx); err != nil {
+			return nil, false, err
 		}
 	}
 	if rel == nil && releaseBody != nil {
 		rel, err = apt.ParseRelease(bytes.NewReader(releaseBody))
 		if err != nil {
-			return nil, fmt.Errorf("parse Release for sources: %w", err)
+			return nil, false, fmt.Errorf("parse Release for sources: %w", err)
 		}
 	}
 	if rel == nil {
-		return nil, nil
+		return nil, false, nil
 	}
 
-	// Single-component cache hit: if SHA256 unchanged, return cached srcs
-	// immediately. Only safe with exactly one component (see
-	// fetchSourcesForComponents): cachedEntry.srcs holds the *merged* result
-	// across every configured component, so comparing it against one
-	// component's own SHA and returning it outright would silently include
-	// other components' Sources in a check that only verified this one
-	// didn't change.
+	if cachedEntry != nil && cachedEntry.srcs != nil && sourcesUnchanged(cachedEntry.srcsRelease, rel, f.src.Component) {
+		return cachedEntry.srcs, false, nil
+	}
+
+	// PDiff patches one component's Sources, and cachedEntry.srcs holds the
+	// merged result across every configured component (see
+	// fetchSourcesForComponents), so it only applies to a single component.
 	if len(f.src.Component) == 1 && cachedEntry != nil && cachedEntry.srcsRelease != nil && cachedEntry.srcs != nil {
 		base := f.src.Component[0] + "/source/"
-		for _, v := range srcVariants {
-			relPath := base + v.ext
-			newEntry, inNew := rel.Files[relPath]
-			oldEntry, inOld := cachedEntry.srcsRelease.Files[relPath]
-			if inNew && inOld && sameDigest(newEntry, oldEntry) {
-				return cachedEntry.srcs, nil
-			}
-		}
-
 		// SHA256 changed  -- try PDiff.
 		if cachedSHA256 := cachedEntry.srcsRelease.Files[base+"Sources"].SHA256; cachedSHA256 != "" {
 			if updated, ok := f.tryPDiffSrc(ctx, rel, base, cachedSHA256, cachedEntry.srcs); ok {
 				if f.cache != nil {
 					f.cache.updateSrcs(cacheKey, rel, updated)
 					if f.cache.valkey != nil {
-						f.cache.publishSrcsToValkey(ctx, f.src.Name, f.src.Suite, f.componentKey(), updated)
+						f.cache.publishSrcsToValkey(ctx, f.src.Name, f.src.Suite, f.componentKey(), rel, updated)
 					}
 				}
-				return updated, nil
+				return updated, false, nil
 			}
 		}
 	}
 
-	srcs, err := f.fetchSourcesForComponents(fetchCtx, rel)
+	srcs, complete, err := f.fetchSourcesForComponents(fetchCtx, rel)
 	if err != nil {
 		// Network/transport failure downloading the Sources file itself (as
 		// opposed to a missing/bad-status variant, which fetchSourcesFile
@@ -1181,17 +1253,17 @@ func (f *Fetcher) fetchSources(ctx context.Context) ([]apt.RawSrc, error) {
 		if haveSrcsFallback {
 			slog.Warn("fetch failed, serving stale sources",
 				"upstream", f.src.Name, "suite", f.src.Suite, "component", f.componentKey(), "err", err)
-			return cachedEntry.srcs, nil
+			return cachedEntry.srcs, true, nil
 		}
-		return nil, err
+		return nil, false, err
 	}
-	if srcs != nil && f.cache != nil {
+	if complete && srcs != nil && f.cache != nil {
 		f.cache.updateSrcs(cacheKey, rel, srcs)
 		if f.cache.valkey != nil {
-			f.cache.publishSrcsToValkey(ctx, f.src.Name, f.src.Suite, f.componentKey(), srcs)
+			f.cache.publishSrcsToValkey(ctx, f.src.Name, f.src.Suite, f.componentKey(), rel, srcs)
 		}
 	}
-	return srcs, nil
+	return srcs, !complete, nil
 }
 
 // fetchSourcesForComponents fetches and merges the Sources file across every
@@ -1200,34 +1272,46 @@ func (f *Fetcher) fetchSources(ctx context.Context) ([]apt.RawSrc, error) {
 // independently: fetchSourcesFile already returns (nil, nil) for a component
 // that lists no Sources variant at all (nothing to contribute, not an
 // error), so those are silently skipped while merged entries still come
-// back from whichever components do have one. A real fetch error on any one
-// component fails the whole call, the same tradeoff fetchPackagesForArch
-// makes for Packages.
-func (f *Fetcher) fetchSourcesForComponents(ctx context.Context, rel *apt.Release) ([]apt.RawSrc, error) {
-	var merged []apt.RawSrc
+// back from whichever components do have one. A component that lists
+// Sources none of which could be used is skipped too, but complete is then
+// false, so the merged result is not cached as the upstream's list. A real
+// fetch error on any one component fails the whole call, the same tradeoff
+// fetchPackagesForArch makes for Packages.
+func (f *Fetcher) fetchSourcesForComponents(ctx context.Context, rel *apt.Release) (merged []apt.RawSrc, complete bool, err error) {
+	complete = true
 	for _, component := range f.src.Component {
 		base := component + "/source/"
 		srcs, err := f.fetchSourcesFile(ctx, rel, base)
+		if errors.Is(err, errNoUsableSources) {
+			complete = false
+			continue
+		}
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		merged = append(merged, srcs...)
 	}
-	return merged, nil
+	return merged, complete, nil
 }
+
+// errNoUsableSources is fetchSourcesFile's error for a component whose
+// Release lists Sources variants none of which could be used.
+var errNoUsableSources = errors.New("no listed Sources variant could be used")
 
 // fetchSourcesFile downloads and parses the Sources file for one component,
 // trying compressed variants in the same order as srcVariants before giving
-// up. Returns (nil, nil) if the Release lists no variant fetchSourcesFile
-// could retrieve.
+// up. Returns (nil, nil) if the Release lists no Sources variant for the
+// component, and errNoUsableSources if it lists one but none could be used.
 func (f *Fetcher) fetchSourcesFile(ctx context.Context, rel *apt.Release, base string) ([]apt.RawSrc, error) {
 	byHash := acquireByHash(rel)
+	listed := false
 	for _, v := range srcVariants {
 		relPath := base + v.ext
 		entry, ok := rel.Files[relPath]
 		if !ok {
 			continue
 		}
+		listed = true
 		data, resp, err := f.getConditional(ctx, f.indexURL(relPath, entry.Hashes(), byHash), "", "")
 		if err != nil {
 			return nil, err
@@ -1259,6 +1343,9 @@ func (f *Fetcher) fetchSourcesFile(ctx context.Context, rel *apt.Release, base s
 			defer rc.Close()
 		}
 		return apt.ParseSourceRaws(boundedReader(r))
+	}
+	if listed {
+		return nil, errNoUsableSources
 	}
 	return nil, nil
 }

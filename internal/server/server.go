@@ -193,11 +193,14 @@ type liveEntry struct {
 	// means.
 	expiry time.Time
 	// fingerprint is avail.QuickFingerprint's result as of this entry's
-	// build. Lets the next rebuild (see rebuildLive) tell "upstreams
-	// reported no real change" apart from "something is actually
-	// different" for the cost of one cheap Release-digest read per
-	// upstream, before ever paying for a full avail.Build -- see
-	// QuickFingerprint's own doc comment.
+	// build, or empty when the build had a fetch failure, a stale mismatch
+	// or a stale fallback, or the files were adopted from a peer whose
+	// notice does not mark its build clean (see liveUpdatedMsg.Clean), so
+	// the next rebuildLive always does a full build. Lets the next rebuild
+	// (see rebuildLive) tell "upstreams reported no real change" apart
+	// from "something is actually different" for the cost of one cheap
+	// Release-digest read per upstream, before ever paying for a full
+	// avail.Build -- see QuickFingerprint's own doc comment.
 	fingerprint string
 }
 
@@ -1725,11 +1728,14 @@ func (s *Server) getLive(ctx context.Context, osName, codename string) (*liveEnt
 	// window in the common case. rebuildLive and startMismatchRetry below
 	// are both background, non-blocking paths and always take the lock.
 	av := s.buildAvailBestEffort(buildCtx, osName, codename)
-	files, hashes, builtAt, expiry, fresh, err := s.buildOrAdoptLiveFiles(buildCtx, osName, codename, av)
+	files, hashes, builtAt, expiry, fresh, peerClean, err := s.buildOrAdoptLiveFiles(buildCtx, osName, codename, av)
 	elapsed := time.Since(buildStart)
 
 	if err == nil {
-		fingerprint, _ := avail.QuickFingerprint(buildCtx, s.cfg, s.client, s.indexCache, osName, codename)
+		var fingerprint string
+		if (fresh || peerClean) && !av.HasFetchFailure && !av.HasStaleMismatch && !av.HasStaleFallback {
+			fingerprint, _ = avail.QuickFingerprint(buildCtx, s.cfg, s.client, s.indexCache, osName, codename)
+		}
 		entry = &liveEntry{av: av, files: files, hashes: hashes, built: builtAt, expiry: expiry, fingerprint: fingerprint}
 		s.swapLiveEntry(osName, codename, entry, fresh)
 		slog.Info("live cache built", "os", osName, "codename", codename, "elapsed", elapsed)
@@ -1859,12 +1865,15 @@ func (s *Server) rebuildLive(osName, codename, cacheKey string, wait chan struct
 		}
 	}
 
-	files, hashes, builtAt, expiry, fresh, err := s.buildOrAdoptLiveFiles(ctx, osName, codename, av)
+	files, hashes, builtAt, expiry, fresh, peerClean, err := s.buildOrAdoptLiveFiles(ctx, osName, codename, av)
 	elapsed := time.Since(buildStart)
 
 	swapped := err == nil
 	if err == nil {
-		fingerprint, _ := avail.QuickFingerprint(ctx, s.cfg, s.client, s.indexCache, osName, codename)
+		var fingerprint string
+		if (fresh || peerClean) && !av.HasFetchFailure && !av.HasStaleMismatch && !av.HasStaleFallback {
+			fingerprint, _ = avail.QuickFingerprint(ctx, s.cfg, s.client, s.indexCache, osName, codename)
+		}
 		newEntry := &liveEntry{av: av, files: files, hashes: hashes, built: builtAt, expiry: expiry, fingerprint: fingerprint}
 		s.swapLiveEntry(osName, codename, newEntry, fresh)
 		slog.Debug("live cache refreshed in background", "os", osName, "codename", codename, "elapsed", elapsed)
@@ -1939,7 +1948,12 @@ func (s *Server) startMismatchRetry(osName, codename string) {
 						"os", osName, "codename", codename, "attempt", i+1)
 					return
 				}
-				files, hashes, builtAt, expiry, fresh, err := s.buildOrAdoptLiveFiles(ctx, osName, codename, av)
+				if av.HasFetchFailure {
+					slog.Warn("mismatch retry: upstream fetch failed, keeping current live cache",
+						"os", osName, "codename", codename, "attempt", i+1)
+					return
+				}
+				files, hashes, builtAt, expiry, fresh, _, err := s.buildOrAdoptLiveFiles(ctx, osName, codename, av)
 				if err != nil {
 					slog.Error("mismatch retry: live file generation failed", "os", osName, "codename", codename, "err", err)
 					return

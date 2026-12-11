@@ -69,6 +69,10 @@ type Available struct {
 	// in a build that's missing a whole upstream is strictly worse than
 	// keeping what's already served, even though it's now a cycle staler.
 	HasFetchFailure bool
+	// HasStaleFallback is true when any upstream's Packages or Sources in
+	// this build are a cached fallback, not the upstream's current data
+	// (upstream.Index.Stale, or FetchSourcesStale's stale).
+	HasStaleFallback bool
 	// Pkgs[component][arch][name] = selected package.
 	Pkgs       map[string]map[string]map[string]Pkg
 	ByPoolPath map[string]Pkg
@@ -203,7 +207,7 @@ func Build(ctx context.Context, cfg *config.Config, client *http.Client, cache *
 	// failing, or that second upstream's stale data could keep getting
 	// served indefinitely, propped up by its siblings' successes re-marking
 	// the layout fresh every cycle without ever giving it a real recheck.
-	var didRealFetch, realFetchFailed atomic.Bool
+	var didRealFetch, realFetchFailed, staleFallback atomic.Bool
 
 	// Fetch all upstreams concurrently.
 	results := make([]upstreamResult, len(jobs))
@@ -229,6 +233,9 @@ func Build(ctx context.Context, cfg *config.Config, client *http.Client, cache *
 					return
 				}
 				didRealFetch.Store(true)
+				if idx.Stale {
+					staleFallback.Store(true)
+				}
 			}
 			var total int
 			for _, stanzas := range idx.ByArch {
@@ -427,7 +434,8 @@ func Build(ctx context.Context, cfg *config.Config, client *http.Client, cache *
 				} else {
 					slog.Debug("upstream Sources outright-adopt miss, falling through to normal fetch path", "upstream", j.src.Name, "suite", j.src.Suite, "component", j.src.ComponentKey(), "layout_data_fresh", layoutDataFresh)
 					var err error
-					raws, err = f.FetchSources(ctx)
+					var stale bool
+					raws, stale, err = f.FetchSourcesStale(ctx)
 					if err != nil {
 						slog.Warn("upstream Sources unavailable, skipping",
 							"upstream", j.src.Name, "suite", j.src.Suite, "component", j.src.ComponentKey(), "err", err)
@@ -435,6 +443,9 @@ func Build(ctx context.Context, cfg *config.Config, client *http.Client, cache *
 						return
 					}
 					didRealFetch.Store(true)
+					if stale {
+						staleFallback.Store(true)
+					}
 				}
 				slog.Debug("fetched upstream Sources", "upstream", j.src.Name, "component", j.src.ComponentKey(), "packages", len(raws))
 				srcResults[i] = srcResult{j.component, j.src, raws}
@@ -508,19 +519,21 @@ func Build(ctx context.Context, cfg *config.Config, client *http.Client, cache *
 			cache.EvictUpstream(f.CacheKey())
 		}
 		// Only mark the layout fresh if at least one real fetch happened this
-		// call AND none of them failed -- if every upstream was itself
-		// adopted outright, extending the window would let trust drift
-		// forever without ever checking upstream again (see
-		// IndexCache.MarkLayoutDataFresh's own doc comment); if even one
-		// upstream's real fetch failed, marking fresh anyway would let that
-		// one upstream's stale data ride indefinitely on its siblings'
-		// success, since every subsequent call would adopt it outright too
-		// without ever giving it its own chance to recheck upstream.
-		if didRealFetch.Load() && !realFetchFailed.Load() {
+		// call AND none of them failed or fell back to cached data -- if
+		// every upstream was itself adopted outright, extending the window
+		// would let trust drift forever without ever checking upstream again
+		// (see IndexCache.MarkLayoutDataFresh's own doc comment); if even one
+		// upstream's real fetch failed or served a stale fallback, marking
+		// fresh anyway would let that one upstream's stale data ride
+		// indefinitely on its siblings' success, since every subsequent call
+		// would adopt it outright too without ever giving it its own chance
+		// to recheck upstream.
+		if didRealFetch.Load() && !realFetchFailed.Load() && !staleFallback.Load() {
 			cache.MarkLayoutDataFresh(ctx, osName, codename, refreshInterval)
 		}
 	}
 	av.HasFetchFailure = realFetchFailed.Load()
+	av.HasStaleFallback = staleFallback.Load()
 
 	return av
 }

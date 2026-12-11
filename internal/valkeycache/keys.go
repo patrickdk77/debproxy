@@ -43,7 +43,8 @@ func (k Keys) UpstreamPkgBucket(upstream, suite, component, arch string) string 
 	return k.Prefix + "up-pkgs:" + k.upstreamPkgTag(upstream, suite, component, arch)
 }
 
-// UpstreamSrcs holds the JSON-encoded parsed apt.RawSrc list.
+// UpstreamSrcs holds the JSON-encoded parsed apt.RawSrc list and the Release
+// it was fetched under.
 func (k Keys) UpstreamSrcs(upstream, suite, component string) string {
 	return k.Prefix + "up:" + k.upstreamTag(upstream, suite, component) + ":srcs"
 }

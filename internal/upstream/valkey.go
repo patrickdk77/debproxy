@@ -93,6 +93,13 @@ type valkeyPayload struct {
 	Release *apt.Release
 }
 
+// valkeySrcsPayload is a Sources list and the Release it was fetched under,
+// stored at Keys.UpstreamSrcs.
+type valkeySrcsPayload struct {
+	Release *apt.Release
+	Srcs    []apt.RawSrc
+}
+
 // adoptFromValkey reports whether Valkey has an unexpired entry for
 // upstream+suite+component and, if so, populates the local cache from it and
 // returns the resulting entry. archs is the set of architectures to load
@@ -170,7 +177,7 @@ func (c *IndexCache) adoptSrcsFromValkey(ctx context.Context, cacheKey, upstream
 		return nil, false
 	}
 
-	srcs, ok := b.fetchSrcs(ctx, upstream, suite, component)
+	payload, ok := b.fetchSrcs(ctx, upstream, suite, component)
 	if !ok {
 		// No srcs cached yet -- but if meta.Release itself confirms none of
 		// these upstream components lists a Sources index at all (see
@@ -182,8 +189,11 @@ func (c *IndexCache) adoptSrcsFromValkey(ctx context.Context, cacheKey, upstream
 		}
 		return nil, false // meta fresh but no srcs cached yet (no replica has fetched sources)
 	}
-	c.updateSrcs(cacheKey, meta.Release, srcs)
-	return srcs, true
+	if !sourcesUnchanged(payload.Release, meta.Release, components) {
+		return nil, false
+	}
+	c.updateSrcs(cacheKey, payload.Release, payload.Srcs)
+	return payload.Srcs, true
 }
 
 // adoptSrcsFromValkeyForComparison is adoptFromValkeyForComparison's Sources
@@ -199,7 +209,7 @@ func (c *IndexCache) adoptSrcsFromValkeyForComparison(ctx context.Context, upstr
 	if !ok {
 		return nil, false
 	}
-	srcs, ok := b.fetchSrcs(ctx, upstream, suite, component)
+	payload, ok := b.fetchSrcs(ctx, upstream, suite, component)
 	if !ok {
 		// Same reasoning as adoptSrcsFromValkey: a confirmed-empty Release
 		// is a resolved answer, not a miss.
@@ -208,7 +218,7 @@ func (c *IndexCache) adoptSrcsFromValkeyForComparison(ctx context.Context, upstr
 		}
 		return nil, false
 	}
-	return &indexCacheEntry{srcsRelease: meta.Release, srcs: srcs}, true
+	return &indexCacheEntry{srcsRelease: payload.Release, srcs: payload.Srcs}, true
 }
 
 // getMetaRaw reads upstream+suite+component's meta from Valkey without
@@ -316,16 +326,16 @@ func (b *valkeyBacking) fetchOneArchPkgs(ctx context.Context, upstream, suite, c
 }
 
 // fetchSrcs reads upstream+suite+component's Sources data from Valkey.
-func (b *valkeyBacking) fetchSrcs(ctx context.Context, upstream, suite, component string) ([]apt.RawSrc, bool) {
-	srcs, ok, err := valkeycache.GetJSON[[]apt.RawSrc](ctx, b.client, b.keys.UpstreamSrcs(upstream, suite, component))
+func (b *valkeyBacking) fetchSrcs(ctx context.Context, upstream, suite, component string) (*valkeySrcsPayload, bool) {
+	payload, ok, err := valkeycache.GetJSON[valkeySrcsPayload](ctx, b.client, b.keys.UpstreamSrcs(upstream, suite, component))
 	if err != nil {
 		slog.Warn("valkey: read upstream srcs failed", "upstream", upstream, "err", err)
 		return nil, false
 	}
-	if !ok {
+	if !ok || payload.Release == nil {
 		return nil, false
 	}
-	return *srcs, true
+	return payload, true
 }
 
 // publishToValkey writes entry through to Valkey and notifies other
@@ -510,12 +520,12 @@ func (b *valkeyBacking) findMembersMissingEntries(ctx context.Context, upstream,
 // publishToValkey since FetchIndex and FetchSources succeed independently,
 // and each should be able to publish what it fetched without waiting on the
 // other.
-func (c *IndexCache) publishSrcsToValkey(ctx context.Context, upstream, suite, component string, srcs []apt.RawSrc) {
+func (c *IndexCache) publishSrcsToValkey(ctx context.Context, upstream, suite, component string, rel *apt.Release, srcs []apt.RawSrc) {
 	if c.valkey == nil {
 		return
 	}
 	b := c.valkey
-	if err := valkeycache.SetJSON(ctx, b.client, b.keys.UpstreamSrcs(upstream, suite, component), srcs); err != nil {
+	if err := valkeycache.SetJSON(ctx, b.client, b.keys.UpstreamSrcs(upstream, suite, component), valkeySrcsPayload{Release: rel, Srcs: srcs}); err != nil {
 		slog.Warn("valkey: write upstream srcs failed", "upstream", upstream, "err", err)
 	}
 }

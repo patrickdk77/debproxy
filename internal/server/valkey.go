@@ -149,6 +149,11 @@ type liveUpdatedMsg struct {
 	Hashes   map[string]string `json:"hashes"`
 	Files    []string          `json:"files"`     // entry.files map keys, e.g. "dists/noble/main/binary-amd64/Packages.gz"
 	SourceID string            `json:"source_id"` // publisher's serverValkeyBacking.instanceID, see handleLiveUpdatedMessage
+	// Clean is true when the build that produced Files had no fetch
+	// failure, stale mismatch or stale fallback. A replica adopting Files
+	// keeps a fingerprint for them only then (see liveEntry.fingerprint).
+	// A notice without the field decodes as false.
+	Clean bool `json:"clean"`
 	// Unhashed carries, inline, the few files a Release cannot name by
 	// hash: dists/<codename>/Release itself, InRelease, and Release.gpg.
 	// Every other file in Files is fetched from the publisher by its
@@ -399,13 +404,17 @@ func (s *Server) handleLiveUpdatedMessage(msg valkey.PubSubMessage) {
 		if !ok {
 			return
 		}
+		var fingerprint string
+		if m.Clean {
+			fingerprint = prev.fingerprint
+		}
 		adopted := &liveEntry{
 			av:          prev.av,
 			files:       files,
 			hashes:      m.Hashes,
 			built:       m.BuiltAt,
 			expiry:      m.Expiry,
-			fingerprint: prev.fingerprint,
+			fingerprint: fingerprint,
 		}
 		s.stageLiveEntry(m.OS, m.Codename, adopted, promoteAt)
 	})
@@ -419,7 +428,9 @@ func (s *Server) handleLiveUpdatedMessage(msg valkey.PubSubMessage) {
 // must then swap them in and announce the new generation -- see
 // swapLiveEntry), false if they were adopted from a peer that already did
 // so (announcing again here would just echo the same notice back out,
-// which every other replica would then also re-announce in turn).
+// which every other replica would then also re-announce in turn). peerClean
+// is the publisher's liveUpdatedMsg.Clean for adopted files, and false for
+// files generated here.
 //
 // av is always built locally by the caller regardless of what this function
 // does (see getLive/rebuildLive/startMismatchRetry): av.ByPoolPath is needed
@@ -428,7 +439,7 @@ func (s *Server) handleLiveUpdatedMessage(msg valkey.PubSubMessage) {
 // replica already refreshed the underlying upstream data -- it becomes
 // cheap local merging. generateLiveFiles' compression is the part that's
 // actually expensive and worth sharing across replicas.
-func (s *Server) buildOrAdoptLiveFiles(ctx context.Context, osName, codename string, av *avail.Available) (files map[string][]byte, hashes map[string]string, builtAt, expiry time.Time, fresh bool, err error) {
+func (s *Server) buildOrAdoptLiveFiles(ctx context.Context, osName, codename string, av *avail.Available) (files map[string][]byte, hashes map[string]string, builtAt, expiry time.Time, fresh, peerClean bool, err error) {
 	// av.Pkgs/av.Srcs are only ever read below, inside generateLiveFiles (and
 	// not at all when adopting from a peer instead) -- nothing reads them
 	// again for the rest of this liveEntry's lifetime once this function
@@ -444,24 +455,25 @@ func (s *Server) buildOrAdoptLiveFiles(ctx context.Context, osName, codename str
 	}()
 
 	if s.valkey != nil {
-		if files, hashes, builtAt, expiry, ok := s.adoptLiveFromPeer(ctx, osName, codename); ok {
-			return files, hashes, builtAt, expiry, false, nil
+		if files, hashes, builtAt, expiry, clean, ok := s.adoptLiveFromPeer(ctx, osName, codename); ok {
+			return files, hashes, builtAt, expiry, false, clean, nil
 		}
 	}
 
 	files, hashes, err = s.generateLiveFiles(ctx, av)
 	if err != nil {
-		return nil, nil, time.Time{}, time.Time{}, false, err
+		return nil, nil, time.Time{}, time.Time{}, false, false, err
 	}
 	builtAt = time.Now()
 	expiry = s.liveExpiry(builtAt)
-	return files, hashes, builtAt, expiry, true, nil
+	return files, hashes, builtAt, expiry, true, false, nil
 }
 
 // adoptLiveFromPeer reports whether another replica has recently published a
 // still-fresh build for osName/codename and, if so, fetches its files
-// directly over HTTP from that replica instead of building locally.
-func (s *Server) adoptLiveFromPeer(ctx context.Context, osName, codename string) (files map[string][]byte, hashes map[string]string, builtAt, expiry time.Time, ok bool) {
+// directly over HTTP from that replica instead of building locally. clean
+// is the notice's Clean.
+func (s *Server) adoptLiveFromPeer(ctx context.Context, osName, codename string) (files map[string][]byte, hashes map[string]string, builtAt, expiry time.Time, clean, ok bool) {
 	b := s.valkey
 	cacheKey := osName + "/" + codename
 
@@ -469,16 +481,16 @@ func (s *Server) adoptLiveFromPeer(ctx context.Context, osName, codename string)
 	notice, ok := b.notices[cacheKey]
 	b.mu.Unlock()
 	if !ok {
-		return nil, nil, time.Time{}, time.Time{}, false
+		return nil, nil, time.Time{}, time.Time{}, false, false
 	}
 	// A zero Expiry is the publisher telling us its generation has no
 	// timer on it at all (schedule.refresh disabled -- see
 	// liveEntry.expiry), not that it expired at the epoch.
 	if !notice.Expiry.IsZero() && !time.Now().Before(notice.Expiry) {
-		return nil, nil, time.Time{}, time.Time{}, false
+		return nil, nil, time.Time{}, time.Time{}, false, false
 	}
 	if len(notice.Files) == 0 || len(notice.Addrs) == 0 {
-		return nil, nil, time.Time{}, time.Time{}, false
+		return nil, nil, time.Time{}, time.Time{}, false, false
 	}
 
 	// No incremental staging callback here, unlike the notice-driven adopt
@@ -492,9 +504,9 @@ func (s *Server) adoptLiveFromPeer(ctx context.Context, osName, codename string)
 	if err != nil {
 		slog.Warn("valkey: fetch live files from peer failed, building locally instead",
 			"os", osName, "codename", codename, "err", err)
-		return nil, nil, time.Time{}, time.Time{}, false
+		return nil, nil, time.Time{}, time.Time{}, false, false
 	}
-	return files, notice.Hashes, notice.BuiltAt, notice.Expiry, true
+	return files, notice.Hashes, notice.BuiltAt, notice.Expiry, notice.Clean, true
 }
 
 // fetchLiveFiles fetches every file in notice.Files from one of notice.Addrs,
@@ -733,6 +745,7 @@ func (s *Server) publishLiveUpdate(osName, codename string, entry *liveEntry) {
 		BuiltAt: entry.built, Expiry: entry.expiry,
 		Hashes: entry.hashes, Files: relpaths,
 		SourceID: b.instanceID,
+		Clean:    entry.av != nil && !entry.av.HasFetchFailure && !entry.av.HasStaleMismatch && !entry.av.HasStaleFallback,
 		Unhashed: unhashed,
 	}
 	data, err := json.Marshal(msg)

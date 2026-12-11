@@ -144,19 +144,6 @@ func (c *IndexCache) EvictUpstream(key string) {
 	c.mu.Unlock()
 }
 
-// expire marks a cache entry as immediately expired so the next FetchIndex call
-// performs a real upstream request. The entry itself is kept so stale archPkgs
-// remain available as a fallback if the next fetch also fails.
-func (c *IndexCache) expire(key string) {
-	c.mu.Lock()
-	if e, ok := c.entries[key]; ok {
-		expired := *e
-		expired.expires = time.Time{}
-		c.entries[key] = &expired
-	}
-	c.mu.Unlock()
-}
-
 // ExpireAll marks every entry as immediately expired so the next FetchIndex
 // calls perform real upstream requests. Cached archPkgs are retained so they
 // remain available for PDiff comparison and stale-fallback on the next fetch.

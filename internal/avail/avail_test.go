@@ -839,3 +839,126 @@ func TestBuildPicksSameWinnerEveryTimeWhenUpstreamsShareAVersion(t *testing.T) {
 		}
 	}
 }
+
+// changingUpstream is a signed upstream with one binary and one source
+// package, hello, at versions the test can bump, and Packages and Sources
+// downloads the test can make lose the connection.
+type changingUpstream struct {
+	url                         string
+	pkgVersion, srcVersion      atomic.Int32
+	breakPackages, breakSources atomic.Bool
+}
+
+func newChangingUpstream(t *testing.T, key *signing.Key) *changingUpstream {
+	t.Helper()
+	u := &changingUpstream{}
+	u.pkgVersion.Store(1)
+	u.srcVersion.Store(1)
+	packagesGZ := func() []byte {
+		var buf bytes.Buffer
+		gz := gzip.NewWriter(&buf)
+		_, _ = fmt.Fprintf(gz, "Package: hello\nVersion: %d.0\nArchitecture: amd64\n", u.pkgVersion.Load())
+		_ = gz.Close()
+		return buf.Bytes()
+	}
+	sources := func() []byte {
+		return []byte(fmt.Sprintf("Package: hello\nVersion: %d.0\nDirectory: pool/main/h/hello\n", u.srcVersion.Load()))
+	}
+	dropConn := func(w http.ResponseWriter) {
+		if hj, ok := w.(http.Hijacker); ok {
+			if conn, _, err := hj.Hijack(); err == nil {
+				_ = conn.Close()
+			}
+		}
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/dists/trixie/InRelease", func(w http.ResponseWriter, _ *http.Request) {
+		pkgs, srcs := packagesGZ(), sources()
+		pkgsSum, srcsSum := sha256.Sum256(pkgs), sha256.Sum256(srcs)
+		inRelease, err := key.SignInline([]byte(fmt.Sprintf(
+			"Origin: Test\nCodename: trixie\nSuite: trixie\nComponents: main\nArchitectures: amd64\nSHA256:\n %s %d main/binary-amd64/Packages.gz\n %s %d main/source/Sources\n",
+			hex.EncodeToString(pkgsSum[:]), len(pkgs),
+			hex.EncodeToString(srcsSum[:]), len(srcs),
+		)))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-cache")
+		_, _ = w.Write(inRelease)
+	})
+	mux.HandleFunc("/dists/trixie/main/binary-amd64/Packages.gz", func(w http.ResponseWriter, _ *http.Request) {
+		if u.breakPackages.Load() {
+			dropConn(w)
+			return
+		}
+		_, _ = w.Write(packagesGZ())
+	})
+	mux.HandleFunc("/dists/trixie/main/source/Sources", func(w http.ResponseWriter, _ *http.Request) {
+		if u.breakSources.Load() {
+			dropConn(w)
+			return
+		}
+		_, _ = w.Write(sources())
+	})
+
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	u.url = srv.URL
+	return u
+}
+
+// A Build that serves an upstream's cached Packages or Sources because the
+// download of its new ones failed reports HasStaleFallback, not
+// HasFetchFailure, and does not mark the layout fresh, where a clean Build
+// does.
+func TestBuildStaleFallbackDoesNotMarkLayoutFresh(t *testing.T) {
+	for i, tc := range []struct {
+		name string
+		fail func(u *changingUpstream)
+	}{
+		{"Sources", func(u *changingUpstream) {
+			u.srcVersion.Store(2)
+			u.breakSources.Store(true)
+		}},
+		{"Packages", func(u *changingUpstream) {
+			u.pkgVersion.Store(2)
+			u.breakPackages.Store(true)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key, keyring := testKey(t)
+			u := newChangingUpstream(t, key)
+			cfg := testConfigWithSources(u.url, keyring)
+			rawClient := newRawTestClient(t)
+			keys := valkeycache.Keys{Prefix: fmt.Sprintf("test-avail-stale-fallback-%d:", i)}
+			ctx := context.Background()
+			cache := upstream.NewIndexCache()
+			cache.EnableValkey(rawClient, keys, time.Minute, 10*time.Second)
+
+			av := avail.Build(ctx, cfg, http.DefaultClient, cache, "debian", "trixie")
+			fresh := cache.LayoutDataFresh(ctx, "debian", "trixie")
+			if av.HasStaleFallback || av.HasFetchFailure || !fresh {
+				t.Fatalf("clean Build: HasStaleFallback=%v HasFetchFailure=%v layout fresh=%v, want false, false, true",
+					av.HasStaleFallback, av.HasFetchFailure, fresh)
+			}
+
+			// The freshness window ends, the upstream publishes new
+			// data, and downloading it fails.
+			if err := rawClient.Do(ctx, rawClient.B().Del().Key(keys.LayoutFresh("debian", "trixie")).Build()).Error(); err != nil {
+				t.Fatal(err)
+			}
+			tc.fail(u)
+			av = avail.Build(ctx, cfg, http.DefaultClient, cache, "debian", "trixie")
+			fresh = cache.LayoutDataFresh(ctx, "debian", "trixie")
+			if !av.HasStaleFallback || av.HasFetchFailure || fresh {
+				t.Fatalf("Build with cached %s: HasStaleFallback=%v HasFetchFailure=%v layout fresh=%v, want true, false, false",
+					tc.name, av.HasStaleFallback, av.HasFetchFailure, fresh)
+			}
+			if pkg, src := av.Pkgs["main"]["amd64"]["hello"].Version, av.Srcs["main"]["hello"].Version; pkg != "1.0" || src != "1.0" {
+				t.Fatalf("served hello %s, source %s; want the cached 1.0 for both", pkg, src)
+			}
+		})
+	}
+}

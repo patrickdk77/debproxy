@@ -431,7 +431,7 @@ func TestBuildOrAdoptLiveFiles_AdoptsFromPeerViaHTTP(t *testing.T) {
 	consumer.handleLiveUpdatedMessage(valkey.PubSubMessage{Message: string(data)})
 
 	av := &avail.Available{}
-	files, gotHashes, gotBuiltAt, gotExpiry, fresh, err := consumer.buildOrAdoptLiveFiles(context.Background(), "debian", "trixie", av)
+	files, gotHashes, gotBuiltAt, gotExpiry, fresh, _, err := consumer.buildOrAdoptLiveFiles(context.Background(), "debian", "trixie", av)
 	if err != nil {
 		t.Fatalf("buildOrAdoptLiveFiles: %v", err)
 	}
@@ -451,7 +451,7 @@ func TestBuildOrAdoptLiveFiles_AdoptsFromPeerViaHTTP(t *testing.T) {
 
 func TestAdoptLiveFromPeer_NoNoticeFails(t *testing.T) {
 	s := newValkeyEnabledServer(t, ":0")
-	_, _, _, _, ok := s.adoptLiveFromPeer(context.Background(), "debian", "trixie")
+	_, _, _, _, _, ok := s.adoptLiveFromPeer(context.Background(), "debian", "trixie")
 	if ok {
 		t.Error("adoptLiveFromPeer() with no recorded notice = true, want false")
 	}
@@ -467,7 +467,7 @@ func TestAdoptLiveFromPeer_ExpiredNoticeFails(t *testing.T) {
 	}
 	s.valkey.mu.Unlock()
 
-	_, _, _, _, ok := s.adoptLiveFromPeer(context.Background(), "debian", "trixie")
+	_, _, _, _, _, ok := s.adoptLiveFromPeer(context.Background(), "debian", "trixie")
 	if ok {
 		t.Error("adoptLiveFromPeer() with an expired notice = true, want false")
 	}
@@ -486,7 +486,7 @@ func TestAdoptLiveFromPeer_UnreachablePeerFallsBackToLocal(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	_, _, _, _, ok := s.adoptLiveFromPeer(ctx, "debian", "trixie")
+	_, _, _, _, _, ok := s.adoptLiveFromPeer(ctx, "debian", "trixie")
 	if ok {
 		t.Error("adoptLiveFromPeer() with an unreachable peer = true, want false (fall back to local build)")
 	}
@@ -723,7 +723,7 @@ func TestBuildOrAdoptLiveFiles_RejectsPeerBytesNotMatchingHash(t *testing.T) {
 	}
 	consumer.handleLiveUpdatedMessage(valkey.PubSubMessage{Message: string(data)})
 
-	files, _, _, _, fresh, err := consumer.buildOrAdoptLiveFiles(context.Background(), "debian", "trixie", &avail.Available{})
+	files, _, _, _, fresh, _, err := consumer.buildOrAdoptLiveFiles(context.Background(), "debian", "trixie", &avail.Available{})
 	if err == nil && !fresh && string(files[fileKey]) == string(impostor) {
 		t.Fatal("impostor bytes were adopted under a hash they do not match")
 	}
